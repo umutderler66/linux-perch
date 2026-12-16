@@ -1,0 +1,164 @@
+//! Turkish translation strings.
+
+pub fn lookup(key: &str) -> Option<&'static str> {
+    Some(match key {
+        // Panels
+        "panel.music" => "Müzik",
+        "panel.search" => "Arama",
+        "panel.ai" => "Yapay Zeka",
+        "panel.calendar" => "Takvim",
+        "panel.todo" => "Yapılacaklar",
+        "panel.notes" => "Notlar",
+        "panel.widgets" => "Araçlar",
+        "panel.wallpapers" => "Duvar Kağıdı",
+        "panel.tools" => "Dönüştürücü",
+        "panel.shelf" => "Dosya Rafı",
+        "panel.taskmgr" => "Görev Yöneticisi",
+        "panel.screentime" => "Ekran Süresi",
+        "panel.clipboard" => "Pano",
+        "panel.notifications" => "Bildirimler",
+        "panel.controls" => "Hızlı Kontroller",
+        "panel.settings" => "Ayarlar",
+
+        // Music
+        "music.nothing" => "Şu an çalan yok",
+        "music.hint" => "Spotify, Firefox veya herhangi bir MPRIS oynatıcı başlatın",
+        "music.lyrics_off" => "Eşzamanlı şarkı sözü kapalı (Ayarlar'dan açabilirsiniz)",
+        "music.lyrics_wait" => "Şarkı sözleri aranıyor…",
+        "music.lyrics_none" => "Şarkı sözü bulunamadı",
+
+        // Search
+        "search.placeholder" => "Uygulama ara, hesapla (örn. 24*7) veya web'de ara…",
+        "search.recent" => "Son Açılanlar",
+        "search.apps" => "Uygulamalar",
+        "search.files" => "Dosyalar",
+        "search.calc" => "Sonuç",
+        "search.web" => "Web'de ara:",
+        "search.empty" => "Eşleşen sonuç yok",
+
+        // AI
+        "ai.subtitle" => "Yapay zeka asistanlarına tek tıkla ulaş",
+
+        // Calendar
+        "cal.placeholder" => "örn. yarın 14:30 toplantı, 10 dk sonra çay",
+        "cal.understood" => "Planlandı:",
+        "cal.empty" => "Bu günde hatırlatıcı veya etkinlik yok",
+        "cal.reminders" => "Hatırlatıcılar",
+        "cal.events" => "Takvim Etkinlikleri",
+
+        // Todo
+        "todo.placeholder" => "Görev ekle (örn. cuma kira öde)…",
+        "todo.done_group" => "tamamlandı",
+        "todo.empty" => "Her şey tamam! Yukarıdan yeni görev ekleyebilirsiniz.",
+        "todo.overdue" => "Gecikti",
+
+        // Notes
+        "notes.placeholder" => "Hızlı notlar alın — otomatik kaydedilir…",
+        "notes.clear" => "Temizle",
+        "notes.copy" => "Kopyala",
+        "notes.chars" => "karakter",
+
+        // Widgets
+        "widgets.weather" => "Hava Durumu",
+        "widgets.drives" => "Diskler",
+        "widgets.timer" => "Sayaç",
+        "widgets.wind" => "Rüzgar",
+        "widgets.free" => "boş",
+        "widgets.start" => "Başlat",
+        "widgets.pause" => "Duraklat",
+        "widgets.reset" => "Sıfırla",
+
+        // Wallpapers
+        "wall.calm" => "Sakin",
+        "wall.nature" => "Doğa",
+        "wall.space" => "Uzay",
+        "wall.minimal" => "Minimal",
+        "wall.daily" => "Günlük",
+        "wall.apply" => "Uygula",
+        "wall.loading" => "Duvar kağıtları yükleniyor…",
+
+        // Tools
+        "tools.screenshot" => "Ekran Görüntüsü",
+        "tools.area" => "Alan Seç",
+        "tools.window" => "Pencere",
+        "tools.fullscreen" => "Tam Ekran",
+        "tools.convert" => "Yerel Dönüştürücü",
+        "tools.pick_file" => "Dönüştürmek için dosya bırakın veya seçin",
+        "tools.converted" => "Orijinal dosyanın yanına kaydedildi",
+
+        // File Shelf
+        "shelf.copy" => "Kopyala",
+        "shelf.move" => "Taşı",
+        "shelf.empty" => "Burada tutmak istediğiniz dosyaları adaya bırakın",
+        "shelf.clear" => "Temizle",
+
+        // Task Manager
+        "taskmgr.cpu" => "İşlemci",
+        "taskmgr.mem" => "Bellek",
+        "taskmgr.end" => "Sonlandır",
+        "taskmgr.sort_cpu" => "Sırala: CPU",
+        "taskmgr.sort_mem" => "Sırala: RAM",
+
+        // Screen time
+        "screentime.today" => "Bugün",
+        "screentime.week" => "Son 7 gün",
+        "screentime.clear" => "Geçmişi temizle",
+        "screentime.empty" => "Henüz uygulama kullanım verisi yok",
+
+        // Clipboard
+        "clip.placeholder" => "Pano geçmişinde ara…",
+        "clip.empty" => "Pano geçmişi boş",
+        "clip.pinned" => "Sabitlendi",
+        "clip.clear" => "Sabitsizleri sil",
+
+        // Notifications
+        "notif.empty" => "Bildirim yok",
+        "notif.clear_all" => "Tümünü temizle",
+
+        // Quick Controls
+        "ctrl.volume" => "Ses",
+        "ctrl.brightness" => "Parlaklık",
+        "ctrl.wifi" => "Wi-Fi",
+        "ctrl.bluetooth" => "Bluetooth",
+        "ctrl.airplane" => "Uçak Modu",
+        "ctrl.nightlight" => "Gece Işığı",
+        "ctrl.energy" => "Güç Tasarrufu",
+        "ctrl.dnd" => "Rahatsız Etme",
+        "ctrl.back" => "Geri",
+        "ctrl.on" => "Açık",
+        "ctrl.off" => "Kapalı",
+        "ctrl.unavailable" => "Kullanılamıyor",
+
+        // Popups
+        "popup.volume" => "Ses",
+        "popup.muted" => "Sessiz",
+        "popup.brightness" => "Parlaklık",
+        "popup.mic_on" => "Mikrofon Açık",
+        "popup.mic_off" => "Mikrofon Kapalı",
+        "popup.caps_on" => "Caps Lock Açık",
+        "popup.caps_off" => "Caps Lock Kapalı",
+        "popup.reminder" => "Hatırlatıcı",
+        "popup.timer_done" => "Süre doldu!",
+
+        // Settings
+        "set.general" => "Genel",
+        "set.appearance" => "Görünüm",
+        "set.tabs" => "Sekmeler",
+        "set.dock" => "Dock",
+        "set.about" => "Hakkında",
+        "set.language" => "Dil",
+        "set.autostart" => "Açılışta başlat",
+        "set.shape" => "Ada şekli",
+        "set.shape_hanging" => "Üst çentik",
+        "set.shape_floating" => "Yüzen hap",
+        "set.theme" => "Tema",
+        "set.opacity" => "Saydamlık",
+        "set.idle" => "Kapalı görünüm",
+        "set.dock_enable" => "Glass Dock'u Aç",
+        "set.dock_edge" => "Dock konumu",
+        "set.dock_floating" => "Yüzen dock",
+        "set.version" => "Sürüm",
+        "set.data_dir" => "Ayar ve veriler yerelde saklanır",
+        _ => return None,
+    })
+}

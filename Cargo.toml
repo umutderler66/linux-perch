@@ -1,0 +1,36 @@
+[package]
+name = "linux-perch"
+version = "1.0.0"
+edition = "2024"
+authors = ["umutderler66"]
+description = "A lightweight Dynamic Island and optional glass dock for Linux (Wayland & X11), written in pure Rust with zero GTK/WebView dependencies."
+license = "MIT"
+repository = "https://github.com/umutderler66/linux-perch"
+keywords = ["linux", "dynamic-island", "dock", "wayland", "x11"]
+categories = ["gui", "os::unix-apis"]
+
+[dependencies]
+tiny-skia = "0.12"
+cosmic-text = "0.19"
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+smithay-client-toolkit = "0.19"
+x11rb = { version = "0.14", features = ["randr", "shape", "xfixes", "allow-unsafe-code"] }
+zbus = "5"
+ureq = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+notify = "8"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

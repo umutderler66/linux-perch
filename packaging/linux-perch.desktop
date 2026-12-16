@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LinuxPerch
+GenericName=Dynamic Island & Glass Dock
+Comment=Lightweight pure-Rust Dynamic Island and optional glass dock for Linux
+Exec=linux-perch
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;
+StartupNotify=false

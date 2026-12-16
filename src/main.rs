@@ -1,0 +1,213 @@
+//! CLI entrypoint for linux-perch.
+
+use std::path::PathBuf;
+
+use clap::{Parser, ValueEnum};
+use linux_perch::app::App;
+use linux_perch::config::{self, BackendChoice};
+use linux_perch::events::EventSender;
+use linux_perch::platform::{self, DockSurfaceSpec, desktop, wayland, x11};
+use linux_perch::shots;
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
+enum BackendArg {
+    Auto,
+    Wayland,
+    X11,
+    Headless,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "linux-perch",
+    version,
+    about = "Lightweight pure-Rust Dynamic Island and Glass Dock for Linux (Wayland & X11)"
+)]
+struct Cli {
+    /// Display backend to use
+    #[arg(long, value_enum)]
+    backend: Option<BackendArg>,
+
+    /// Enable Glass Dock regardless of config
+    #[arg(long)]
+    dock: bool,
+
+    /// Disable Glass Dock regardless of config
+    #[arg(long)]
+    no_dock: bool,
+
+    /// Start expanded on the Settings tab
+    #[arg(long)]
+    settings: bool,
+
+    /// Render showcase PNG gallery into the target directory and exit
+    #[arg(long, value_name = "DIR")]
+    screenshots: Option<PathBuf>,
+
+    /// Print default TOML configuration and exit
+    #[arg(long)]
+    print_default_config: bool,
+
+    /// Install XDG autostart desktop entry and exit
+    #[arg(long)]
+    install_autostart: bool,
+
+    /// Remove XDG autostart desktop entry and exit
+    #[arg(long)]
+    uninstall_autostart: bool,
+
+    /// Check Linux environment utilities, D-Bus, and display protocol availability
+    #[arg(long)]
+    check_env: bool,
+
+    /// Exit cleanly after N milliseconds (useful for Xvfb / CI smoke testing)
+    #[arg(long, value_name = "MS")]
+    smoke_exit_ms: Option<u64>,
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = Cli::parse();
+
+    if cli.print_default_config {
+        print!("{}", config::default_toml_string());
+        return;
+    }
+
+    if cli.check_env {
+        println!("{}", platform::check_env_report());
+        return;
+    }
+
+    if cli.install_autostart {
+        match desktop::install_autostart() {
+            Ok(p) => println!("Installed autostart entry at {}", p.display()),
+            Err(e) => {
+                eprintln!("Failed to install autostart: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if cli.uninstall_autostart {
+        match desktop::uninstall_autostart() {
+            Ok(()) => println!("Removed autostart entry."),
+            Err(e) => {
+                eprintln!("Failed to remove autostart: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(dir) = cli.screenshots {
+        match shots::render_gallery(&dir) {
+            Ok(paths) => {
+                println!(
+                    "Rendered {} screenshots into {}:",
+                    paths.len(),
+                    dir.display()
+                );
+                for p in paths {
+                    println!("  - {}", p.display());
+                }
+            }
+            Err(e) => {
+                eprintln!("Screenshot rendering failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let mut cfg = config::load_or_create_config();
+    if cli.dock {
+        cfg.dock.enabled = true;
+    } else if cli.no_dock {
+        cfg.dock.enabled = false;
+    }
+
+    let backend = match cli.backend {
+        Some(BackendArg::Auto) => BackendChoice::Auto,
+        Some(BackendArg::Wayland) => BackendChoice::Wayland,
+        Some(BackendArg::X11) => BackendChoice::X11,
+        Some(BackendArg::Headless) => BackendChoice::Headless,
+        None => cfg.general.backend,
+    };
+
+    if backend == BackendChoice::Headless {
+        let (tx, rx) = EventSender::channel();
+        let mut app = App::new(cfg, tx, rx, cli.settings);
+        let (w, h, _, _, _) = app.draw_island_frame(1.0, None, None);
+        log::info!("Headless frame rendered cleanly ({w}x{h})");
+        return;
+    }
+
+    let (mut tx, rx) = EventSender::channel();
+    let mut wake_source = None;
+    let try_wayland = matches!(backend, BackendChoice::Auto | BackendChoice::Wayland)
+        && std::env::var_os("WAYLAND_DISPLAY").is_some();
+
+    if try_wayland && let Ok((waker, src)) = wayland::make_waker() {
+        tx = tx.with_wake(waker);
+        wake_source = Some(src);
+    }
+
+    let app = Box::new(App::new(cfg.clone(), tx, rx, cli.settings));
+    app.spawn_background_workers();
+
+    let (iw_dip, ih_dip) = app.surface_dims_dip();
+    let dock_spec = if app.cfg.dock.enabled {
+        Some(DockSurfaceSpec {
+            edge: app.cfg.dock.edge,
+            width_dip: app.dock.surface_width_dip(&app.cfg.dock),
+            height_dip: app.dock.surface_height_dip(&app.cfg.dock),
+            reserve_space: app.cfg.dock.hide == config::DockHide::Never,
+        })
+    } else {
+        None
+    };
+
+    let mut host: Box<dyn linux_perch::platform::PlatformHost> = app;
+
+    if try_wayland {
+        let wl_opts = wayland::WaylandRunOptions {
+            island_size_dip: (iw_dip.ceil() as u32, ih_dip.ceil() as u32),
+            island_reserve_dip: if cfg.island.reserve {
+                (cfg.island.collapsed_h + 4.0).ceil() as i32
+            } else {
+                0
+            },
+            dock: dock_spec.clone(),
+            smoke_exit_ms: cli.smoke_exit_ms,
+        };
+        match wayland::run(host, wl_opts, wake_source) {
+            Ok(()) => return,
+            Err((err, returned_host)) => {
+                if backend == BackendChoice::Wayland {
+                    eprintln!("Wayland backend failed: {err}");
+                    std::process::exit(1);
+                }
+                log::warn!("Wayland unavailable ({err}); falling back to X11");
+                host = returned_host;
+            }
+        }
+    }
+
+    let x11_opts = x11::X11RunOptions {
+        island_size_px: (iw_dip.ceil() as u16, ih_dip.ceil() as u16),
+        island_reserve_px: if cfg.island.reserve {
+            (cfg.island.collapsed_h + 4.0).ceil() as u32
+        } else {
+            0
+        },
+        dock: dock_spec,
+        smoke_exit_ms: cli.smoke_exit_ms,
+    };
+
+    if let Err(e) = x11::run(host.as_mut(), x11_opts) {
+        eprintln!("Failed to start display backend: {e}");
+        std::process::exit(1);
+    }
+}

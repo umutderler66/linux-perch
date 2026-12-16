@@ -1,0 +1,374 @@
+//! Tools tab: native Linux screenshot triggers and local non-destructive file converter.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use chrono::Local;
+
+use crate::config::ThemeColors;
+use crate::geometry::RectF;
+use crate::i18n::{self, Lang};
+use crate::panels::{Panel, PanelCtx, PanelId};
+use crate::platform::desktop::command_exists;
+use crate::ui::hit::{Action, HitRegion};
+use crate::ui::icons::{self, Icon};
+use crate::ui::painter::{FontWeight, Painter, TextAlign};
+
+#[derive(Default)]
+pub struct ToolsPanel {
+    pub staged_file: Option<PathBuf>,
+    pub status: Option<String>,
+}
+
+impl ToolsPanel {
+    pub fn set_staged_file(&mut self, path: PathBuf) {
+        self.staged_file = Some(path);
+        self.status = None;
+    }
+}
+
+impl Panel for ToolsPanel {
+    fn id(&self) -> PanelId {
+        PanelId::Tools
+    }
+
+    fn draw(
+        &mut self,
+        p: &mut Painter,
+        area: RectF,
+        theme: &ThemeColors,
+        lang: Lang,
+        hits: &mut Vec<HitRegion>,
+    ) {
+        // Top section: Screenshot
+        let shot_card = RectF::new(area.x, area.y, area.w, 82.0);
+        p.fill_rounded_rect(shot_card, 13.0, theme.card_bg);
+        p.stroke_rounded_rect(shot_card, 13.0, 1.0, theme.border);
+        icons::draw_icon(
+            p,
+            Icon::Camera,
+            RectF::new(shot_card.x + 12.0, shot_card.y + 10.0, 16.0, 16.0),
+            theme.accent,
+        );
+        p.draw_text(
+            RectF::new(shot_card.x + 34.0, shot_card.y + 8.0, 200.0, 20.0),
+            i18n::t(lang, "tools.screenshot"),
+            12.5,
+            FontWeight::SemiBold,
+            theme.text,
+            TextAlign::Left,
+        );
+
+        let btns = [
+            (i18n::t(lang, "tools.area"), Action::ToolsScreenshotArea),
+            (i18n::t(lang, "tools.window"), Action::ToolsScreenshotWindow),
+            (
+                i18n::t(lang, "tools.fullscreen"),
+                Action::ToolsScreenshotFull,
+            ),
+        ];
+        let bw = (shot_card.w - 40.0) / 3.0;
+        for (i, (label, act)) in btns.into_iter().enumerate() {
+            let br = RectF::new(
+                shot_card.x + 12.0 + i as f32 * (bw + 8.0),
+                shot_card.y + 36.0,
+                bw,
+                34.0,
+            );
+            p.fill_rounded_rect(br, 9.0, theme.card_hover);
+            p.draw_text(
+                br,
+                label,
+                11.5,
+                FontWeight::SemiBold,
+                theme.text,
+                TextAlign::Center,
+            );
+            hits.push(HitRegion::new(br, act));
+        }
+
+        // Bottom section: Local File Converter
+        let conv_card = RectF::new(
+            area.x,
+            shot_card.bottom() + 12.0,
+            area.w,
+            area.bottom() - shot_card.bottom() - 12.0,
+        );
+        p.fill_rounded_rect(conv_card, 13.0, theme.card_bg);
+        p.stroke_rounded_rect(conv_card, 13.0, 1.0, theme.border);
+        icons::draw_icon(
+            p,
+            Icon::Convert,
+            RectF::new(conv_card.x + 12.0, conv_card.y + 10.0, 16.0, 16.0),
+            theme.accent,
+        );
+        p.draw_text(
+            RectF::new(conv_card.x + 34.0, conv_card.y + 8.0, 220.0, 20.0),
+            i18n::t(lang, "tools.convert"),
+            12.5,
+            FontWeight::SemiBold,
+            theme.text,
+            TextAlign::Left,
+        );
+
+        let sub = self
+            .status
+            .as_deref()
+            .or_else(|| {
+                self.staged_file
+                    .as_ref()
+                    .and_then(|f| f.file_name())
+                    .and_then(|s| s.to_str())
+            })
+            .unwrap_or_else(|| i18n::t(lang, "tools.pick_file"));
+        p.draw_text(
+            RectF::new(
+                conv_card.x + 12.0,
+                conv_card.y + 32.0,
+                conv_card.w - 24.0,
+                18.0,
+            ),
+            sub,
+            11.0,
+            FontWeight::Regular,
+            theme.subtext,
+            TextAlign::Left,
+        );
+
+        let targets = ["png", "jpg", "webp", "mp3", "mp4", "pdf"];
+        let tw = (conv_card.w - 24.0 - 5.0 * 6.0) / 6.0;
+        let ty = conv_card.bottom() - 40.0;
+        for (i, ext) in targets.into_iter().enumerate() {
+            let tr = RectF::new(conv_card.x + 12.0 + i as f32 * (tw + 6.0), ty, tw, 28.0);
+            let active = self.staged_file.is_some();
+            p.fill_rounded_rect(
+                tr,
+                8.0,
+                if active {
+                    theme.accent.scale_alpha(0.24)
+                } else {
+                    theme.card_hover
+                },
+            );
+            p.draw_text(
+                tr,
+                &ext.to_ascii_uppercase(),
+                10.5,
+                FontWeight::Bold,
+                if active { theme.text } else { theme.subtext },
+                TextAlign::Center,
+            );
+            hits.push(HitRegion::new(
+                tr,
+                Action::ToolsConvertFormat(ext.to_string()),
+            ));
+        }
+    }
+
+    fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
+        match action {
+            Action::ToolsScreenshotArea => {
+                self.status = Some(take_screenshot("area"));
+                true
+            }
+            Action::ToolsScreenshotWindow => {
+                self.status = Some(take_screenshot("window"));
+                true
+            }
+            Action::ToolsScreenshotFull => {
+                self.status = Some(take_screenshot("full"));
+                true
+            }
+            Action::ToolsConvertFormat(ext) => {
+                if let Some(src) = &self.staged_file {
+                    match convert_file(src, ext) {
+                        Ok(out) => {
+                            self.status = Some(format!(
+                                "{}: {}",
+                                i18n::t(ctx.lang, "tools.converted"),
+                                out.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                            ));
+                        }
+                        Err(e) => self.status = Some(e),
+                    }
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+fn take_screenshot(mode: &str) -> String {
+    let dir = dirs::picture_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("LinuxPerch");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = Local::now().format("%Y-%m-%d_%H-%M-%S");
+    let out = dir.join(format!("shot-{ts}.png"));
+    let out_s = out.display().to_string();
+
+    if command_exists("grim") {
+        if mode == "area" && command_exists("slurp") {
+            let geom = Command::new("slurp").output().ok();
+            if let Some(g) = geom
+                && g.status.success()
+            {
+                let region = String::from_utf8_lossy(&g.stdout).trim().to_string();
+                let _ = Command::new("grim").args(["-g", &region, &out_s]).spawn();
+                return out_s;
+            }
+        }
+        let _ = Command::new("grim").arg(&out_s).spawn();
+        return out_s;
+    }
+    if command_exists("gnome-screenshot") {
+        let flag = match mode {
+            "area" => "-a",
+            "window" => "-w",
+            _ => "-f",
+        };
+        let _ = Command::new("gnome-screenshot")
+            .args([flag, &out_s])
+            .spawn();
+        return out_s;
+    }
+    if command_exists("spectacle") {
+        let flag = match mode {
+            "area" => "-r",
+            "window" => "-a",
+            _ => "-f",
+        };
+        let _ = Command::new("spectacle")
+            .args(["-b", flag, "-o", &out_s])
+            .spawn();
+        return out_s;
+    }
+    if command_exists("scrot") {
+        let mut cmd = Command::new("scrot");
+        if mode == "area" {
+            cmd.arg("-s");
+        } else if mode == "window" {
+            cmd.arg("-u");
+        }
+        let _ = cmd.arg(&out_s).spawn();
+        return out_s;
+    }
+    "No screenshot tool (grim/spectacle/gnome-screenshot/scrot)".to_string()
+}
+
+/// Generates a non-overwriting destination path next to `src`.
+pub fn unique_output_path(src: &Path, new_ext: &str) -> PathBuf {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("converted");
+    let first = parent.join(format!("{stem}.{new_ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 1..=999 {
+        let cand = parent.join(format!("{stem} ({n}).{new_ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    parent.join(format!("{stem}-out.{new_ext}"))
+}
+
+/// Converts `src` locally into `target_ext` without modifying or overwriting `src`.
+pub fn convert_file(src: &Path, target_ext: &str) -> Result<PathBuf, String> {
+    if !src.exists() {
+        return Err("Source file does not exist".into());
+    }
+    let ext_low = target_ext.trim_start_matches('.').to_ascii_lowercase();
+    let dst = unique_output_path(src, &ext_low);
+
+    // Pure-Rust image conversion (zero external dependencies)
+    if matches!(
+        ext_low.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff"
+    ) && let Ok(img) = image::open(src)
+    {
+        if ext_low == "jpg" || ext_low == "jpeg" {
+            img.to_rgb8()
+                .save(&dst)
+                .map_err(|e| format!("save jpg: {e}"))?;
+        } else {
+            img.save(&dst).map_err(|e| format!("save image: {e}"))?;
+        }
+        return Ok(dst);
+    }
+
+    // Audio / video via ffmpeg
+    if matches!(ext_low.as_str(), "mp3" | "wav" | "flac" | "m4a" | "mp4") {
+        if !command_exists("ffmpeg") {
+            return Err("ffmpeg is required for audio/video conversion".into());
+        }
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-i",
+                &src.display().to_string(),
+                &dst.display().to_string(),
+            ])
+            .status()
+            .map_err(|e| format!("ffmpeg: {e}"))?;
+        if status.success() {
+            return Ok(dst);
+        }
+        return Err("ffmpeg failed to convert file".into());
+    }
+
+    // Documents via LibreOffice headless
+    if ext_low == "pdf" && command_exists("libreoffice") {
+        let out_dir = dst.parent().unwrap_or_else(|| Path::new("."));
+        let status = Command::new("libreoffice")
+            .args([
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                &out_dir.display().to_string(),
+                &src.display().to_string(),
+            ])
+            .status()
+            .map_err(|e| format!("libreoffice: {e}"))?;
+        if status.success() {
+            return Ok(dst);
+        }
+    }
+
+    Err(format!("Unsupported conversion to .{ext_low}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_png_to_jpg_and_webp_without_overwriting_original() {
+        let dir = std::env::temp_dir().join(format!("linux_perch_conv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.png");
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 180, 220, 255]));
+        img.save(&src).unwrap();
+
+        let jpg = convert_file(&src, "jpg").expect("png -> jpg");
+        assert!(jpg.exists());
+        assert_ne!(jpg, src);
+
+        let webp = convert_file(&src, "webp").expect("png -> webp");
+        assert!(webp.exists());
+
+        // Second conversion must auto-number instead of overwriting
+        let jpg2 = convert_file(&src, "jpg").expect("second png -> jpg");
+        assert_ne!(jpg2, jpg);
+        assert!(jpg2.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

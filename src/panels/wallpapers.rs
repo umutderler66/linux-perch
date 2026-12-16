@@ -1,0 +1,359 @@
+//! Wallpapers tab: curated sections, dominant theme color extraction, and native Linux wallpaper setter.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::config::{self, Backdrop, Rgba, ThemeColors};
+use crate::events::{AppEvent, EventSender};
+use crate::geometry::RectF;
+use crate::i18n::{self, Lang};
+use crate::panels::{Panel, PanelCtx, PanelId};
+use crate::platform::desktop::command_exists;
+use crate::ui::hit::{Action, HitRegion};
+use crate::ui::icons::{self, Icon};
+use crate::ui::painter::{FontWeight, Painter, TextAlign};
+
+#[derive(Clone)]
+pub struct WallpaperEntry {
+    pub title: String,
+    pub path: PathBuf,
+    pub thumb_rgba: Vec<u8>,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+}
+
+pub struct WallpapersPanel {
+    pub section: String,
+    pub entries: Vec<WallpaperEntry>,
+    loading: bool,
+}
+
+impl Default for WallpapersPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WallpapersPanel {
+    pub fn new() -> Self {
+        let mut s = Self {
+            section: "calm".to_string(),
+            entries: Vec::new(),
+            loading: false,
+        };
+        s.load_local_or_procedural();
+        s
+    }
+
+    fn load_local_or_procedural(&mut self) {
+        let dir = config::data_dir().join("wallpapers");
+        let _ = std::fs::create_dir_all(&dir);
+        let palettes = [
+            (
+                "Dusk Ridge",
+                Rgba(58, 36, 84, 255),
+                Rgba(210, 120, 134, 255),
+            ),
+            (
+                "Nordic Mist",
+                Rgba(24, 48, 68, 255),
+                Rgba(74, 158, 178, 255),
+            ),
+            (
+                "Deep Nebula",
+                Rgba(18, 20, 44, 255),
+                Rgba(114, 72, 208, 255),
+            ),
+            (
+                "Pine Valley",
+                Rgba(18, 44, 34, 255),
+                Rgba(78, 176, 128, 255),
+            ),
+            (
+                "Solar Ember",
+                Rgba(46, 22, 28, 255),
+                Rgba(234, 126, 86, 255),
+            ),
+            (
+                "Slate Horizon",
+                Rgba(30, 36, 48, 255),
+                Rgba(96, 126, 168, 255),
+            ),
+        ];
+        self.entries = palettes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (title, c1, c2))| {
+                let path = dir.join(format!("{}-{}.png", self.section, i + 1));
+                let (rgba, w, h) = make_gradient_thumb(160, 100, c1, c2);
+                WallpaperEntry {
+                    title: title.to_string(),
+                    path,
+                    thumb_rgba: rgba,
+                    thumb_w: w,
+                    thumb_h: h,
+                }
+            })
+            .collect();
+    }
+
+    fn fetch_online(&mut self, tx: EventSender) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        let section = self.section.clone();
+        let dir = config::data_dir().join("wallpapers");
+        std::thread::Builder::new()
+            .name("wallpapers".into())
+            .spawn(move || {
+                let _ = std::fs::create_dir_all(&dir);
+                let mut paths = Vec::new();
+                for i in 1..=3 {
+                    let seed = format!("linuxperch-{section}-{i}");
+                    let url = format!("https://picsum.photos/seed/{seed}/1280/720");
+                    let dest = dir.join(format!("{seed}.jpg"));
+                    if !dest.exists()
+                        && let Ok(mut resp) = ureq::get(&url).call()
+                        && let Ok(bytes) = resp.body_mut().read_to_vec()
+                    {
+                        let _ = std::fs::write(&dest, &bytes);
+                    }
+                    if dest.exists() {
+                        paths.push((format!("{section} #{i}"), dest));
+                    }
+                }
+                tx.send(AppEvent::WallpapersFetched { section, paths });
+            })
+            .ok();
+    }
+}
+
+impl Panel for WallpapersPanel {
+    fn id(&self) -> PanelId {
+        PanelId::Wallpapers
+    }
+
+    fn draw(
+        &mut self,
+        p: &mut Painter,
+        area: RectF,
+        theme: &ThemeColors,
+        lang: Lang,
+        hits: &mut Vec<HitRegion>,
+    ) {
+        // Section pills
+        let sections = [
+            ("calm", i18n::t(lang, "wall.calm")),
+            ("nature", i18n::t(lang, "wall.nature")),
+            ("space", i18n::t(lang, "wall.space")),
+            ("minimal", i18n::t(lang, "wall.minimal")),
+            ("daily", i18n::t(lang, "wall.daily")),
+        ];
+        let mut sx = area.x;
+        for (id, label) in sections {
+            let w = 72.0;
+            let r = RectF::new(sx, area.y, w, 24.0);
+            let active = self.section == id;
+            p.fill_rounded_rect(r, 8.0, if active { theme.accent } else { theme.card_bg });
+            p.draw_text(
+                r,
+                label,
+                11.0,
+                FontWeight::SemiBold,
+                if active {
+                    Rgba(16, 18, 24, 255)
+                } else {
+                    theme.text
+                },
+                TextAlign::Center,
+            );
+            hits.push(HitRegion::new(r, Action::WallpaperSection(id.to_string())));
+            sx += w + 8.0;
+        }
+
+        let ref_r = RectF::new(area.right() - 26.0, area.y, 26.0, 24.0);
+        p.fill_rounded_rect(ref_r, 8.0, theme.card_bg);
+        icons::draw_icon(p, Icon::Refresh, ref_r.inset(5.0), theme.text);
+        hits.push(HitRegion::new(ref_r, Action::WallpaperRefresh));
+
+        let cols = 3usize;
+        let gap = 10.0;
+        let card_w = (area.w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let card_h = 82.0;
+        let top_y = area.y + 34.0;
+
+        for (i, w) in self.entries.iter().take(6).enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let card = RectF::new(
+                area.x + col as f32 * (card_w + gap),
+                top_y + row as f32 * (card_h + gap),
+                card_w,
+                card_h,
+            );
+            p.draw_image_rounded(card, 11.0, &w.thumb_rgba, w.thumb_w, w.thumb_h);
+            p.stroke_rounded_rect(card, 11.0, 1.0, theme.border);
+            let bar = RectF::new(card.x + 6.0, card.bottom() - 22.0, card.w - 12.0, 17.0);
+            p.fill_rounded_rect(bar, 6.0, Rgba(12, 12, 18, 175));
+            p.draw_text(
+                bar,
+                &w.title,
+                10.0,
+                FontWeight::SemiBold,
+                Rgba::WHITE,
+                TextAlign::Center,
+            );
+            hits.push(HitRegion::new(card, Action::WallpaperApply(w.path.clone())));
+        }
+    }
+
+    fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
+        match action {
+            Action::WallpaperSection(sec) => {
+                self.section = sec.clone();
+                self.load_local_or_procedural();
+                true
+            }
+            Action::WallpaperRefresh => {
+                self.fetch_online(ctx.tx.clone());
+                true
+            }
+            Action::WallpaperApply(path) => {
+                if let Some(entry) = self.entries.iter().find(|e| &e.path == path) {
+                    if !path.exists() {
+                        let _ =
+                            save_rgba_png(path, &entry.thumb_rgba, entry.thumb_w, entry.thumb_h);
+                    }
+                    let colors = extract_theme_from_rgba(&entry.thumb_rgba);
+                    config::set_wallpaper_theme(colors);
+                    apply_linux_wallpaper(path);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
+        if let AppEvent::WallpapersFetched { section, paths } = event
+            && *section == self.section
+        {
+            self.loading = false;
+            for (title, path) in paths {
+                if let Ok(img) = image::open(path) {
+                    let thumb = img.resize_exact(160, 100, image::imageops::FilterType::Triangle);
+                    self.entries.insert(
+                        0,
+                        WallpaperEntry {
+                            title: title.clone(),
+                            path: path.clone(),
+                            thumb_rgba: thumb.to_rgba8().into_raw(),
+                            thumb_w: 160,
+                            thumb_h: 100,
+                        },
+                    );
+                }
+            }
+            self.entries.truncate(6);
+            return true;
+        }
+        false
+    }
+}
+
+pub fn extract_theme_from_rgba(rgba: &[u8]) -> ThemeColors {
+    let mut r_sum = 0u64;
+    let mut g_sum = 0u64;
+    let mut b_sum = 0u64;
+    let mut cnt = 0u64;
+    for px in rgba.as_chunks::<4>().0.iter().step_by(4) {
+        r_sum += u64::from(px[0]);
+        g_sum += u64::from(px[1]);
+        b_sum += u64::from(px[2]);
+        cnt += 1;
+    }
+    let cnt = cnt.max(1);
+    let r = (r_sum / cnt) as u8;
+    let g = (g_sum / cnt) as u8;
+    let b = (b_sum / cnt) as u8;
+    let tint = Rgba((r / 3).max(16), (g / 3).max(16), (b / 3).max(20), 220);
+    let accent = Rgba(r.max(90), g.max(90), b.max(110), 255);
+    ThemeColors {
+        backdrop: Backdrop::Glass,
+        tint,
+        card_bg: Rgba(255, 255, 255, 20),
+        card_hover: Rgba(255, 255, 255, 34),
+        border: Rgba(255, 255, 255, 38),
+        text: Rgba::WHITE,
+        subtext: Rgba(225, 225, 238, 175),
+        accent,
+        danger: Rgba(248, 113, 113, 255),
+        success: Rgba(74, 222, 128, 255),
+        warning: Rgba(251, 191, 36, 255),
+    }
+}
+
+fn apply_linux_wallpaper(path: &Path) {
+    let p = path.display().to_string();
+    if command_exists("swww") {
+        let _ = Command::new("swww").args(["img", &p]).spawn();
+    } else if command_exists("plasma-apply-wallpaperimage") {
+        let _ = Command::new("plasma-apply-wallpaperimage").arg(&p).spawn();
+    } else if command_exists("gsettings") {
+        let uri = format!("file://{p}");
+        let _ = Command::new("gsettings")
+            .args(["set", "org.gnome.desktop.background", "picture-uri", &uri])
+            .spawn();
+        let _ = Command::new("gsettings")
+            .args([
+                "set",
+                "org.gnome.desktop.background",
+                "picture-uri-dark",
+                &uri,
+            ])
+            .spawn();
+    } else if command_exists("feh") {
+        let _ = Command::new("feh").args(["--bg-fill", &p]).spawn();
+    }
+}
+
+fn make_gradient_thumb(w: u32, h: u32, c1: Rgba, c2: Rgba) -> (Vec<u8>, u32, u32) {
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let fy = y as f32 / h as f32;
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let t = (fx * 0.45 + fy * 0.55).clamp(0.0, 1.0);
+            let mix = c1.lerp(c2, t);
+            let idx = ((y * w + x) * 4) as usize;
+            out[idx] = mix.0;
+            out[idx + 1] = mix.1;
+            out[idx + 2] = mix.2;
+            out[idx + 3] = 255;
+        }
+    }
+    (out, w, h)
+}
+
+fn save_rgba_png(path: &Path, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let img = image::RgbaImage::from_raw(w, h, rgba.to_vec()).ok_or("bad raw image")?;
+    img.save(path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_theme_produces_dark_readable_tint() {
+        let (rgba, _, _) =
+            make_gradient_thumb(32, 32, Rgba(220, 120, 80, 255), Rgba(180, 90, 210, 255));
+        let theme = extract_theme_from_rgba(&rgba);
+        assert!(theme.tint.is_dark());
+        assert_eq!(theme.text, Rgba::WHITE);
+    }
+}

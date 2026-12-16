@@ -1,0 +1,13 @@
+[Unit]
+Description=LinuxPerch Dynamic Island and Glass Dock
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/linux-perch
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,276 @@
+//! File Shelf tab: remembers dropped paths with Copy/Move mode and quick actions.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{self, Rgba, ThemeColors};
+use crate::geometry::RectF;
+use crate::i18n::{self, Lang};
+use crate::panels::clipboard::copy_to_system_clipboard;
+use crate::panels::{Panel, PanelCtx, PanelId};
+use crate::platform::desktop;
+use crate::storage;
+use crate::ui::hit::{Action, HitRegion};
+use crate::ui::icons::{self, Icon};
+use crate::ui::painter::{FontWeight, Painter, TextAlign};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ShelfData {
+    move_mode: bool,
+    paths: Vec<PathBuf>,
+}
+
+pub struct ShelfPanel {
+    pub move_mode: bool,
+    pub paths: Vec<PathBuf>,
+}
+
+impl Default for ShelfPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShelfPanel {
+    pub fn new() -> Self {
+        let data: ShelfData = storage::read_json(&config::data_dir().join("shelf.json"));
+        Self {
+            move_mode: data.move_mode,
+            paths: data.paths,
+        }
+    }
+
+    pub fn set_demo_data(&mut self) {
+        self.paths = vec![
+            PathBuf::from("/home/user/Documents/architecture-notes.md"),
+            PathBuf::from("/home/user/Pictures/dusk-gradient.png"),
+            PathBuf::from("/home/user/Downloads/linux-perch-v1.0.0.tar.gz"),
+            PathBuf::from("/home/user/Videos/demo-capture.mp4"),
+        ];
+    }
+
+    pub fn add_paths(&mut self, dropped: Vec<PathBuf>) {
+        for p in dropped {
+            if !self.paths.contains(&p) {
+                self.paths.insert(0, p);
+            }
+        }
+        self.paths.truncate(24);
+        self.save();
+    }
+
+    fn save(&self) {
+        let _ = storage::write_json_atomic(
+            &config::data_dir().join("shelf.json"),
+            &ShelfData {
+                move_mode: self.move_mode,
+                paths: self.paths.clone(),
+            },
+        );
+    }
+}
+
+impl Panel for ShelfPanel {
+    fn id(&self) -> PanelId {
+        PanelId::Shelf
+    }
+
+    fn draw(
+        &mut self,
+        p: &mut Painter,
+        area: RectF,
+        theme: &ThemeColors,
+        lang: Lang,
+        hits: &mut Vec<HitRegion>,
+    ) {
+        // Header row: Copy / Move toggle + Clear
+        let mode_r = RectF::new(area.x, area.y, 148.0, 26.0);
+        p.fill_rounded_rect(mode_r, 8.0, theme.card_bg);
+        let half = mode_r.w * 0.5;
+        let copy_pill = RectF::new(mode_r.x + 2.0, mode_r.y + 2.0, half - 2.0, 22.0);
+        let move_pill = RectF::new(mode_r.x + half, mode_r.y + 2.0, half - 2.0, 22.0);
+        if !self.move_mode {
+            p.fill_rounded_rect(copy_pill, 6.0, theme.accent);
+        } else {
+            p.fill_rounded_rect(move_pill, 6.0, theme.accent);
+        }
+        p.draw_text(
+            copy_pill,
+            i18n::t(lang, "shelf.copy"),
+            11.0,
+            FontWeight::SemiBold,
+            if !self.move_mode {
+                Rgba(16, 18, 24, 255)
+            } else {
+                theme.text
+            },
+            TextAlign::Center,
+        );
+        p.draw_text(
+            move_pill,
+            i18n::t(lang, "shelf.move"),
+            11.0,
+            FontWeight::SemiBold,
+            if self.move_mode {
+                Rgba(16, 18, 24, 255)
+            } else {
+                theme.text
+            },
+            TextAlign::Center,
+        );
+        hits.push(HitRegion::new(mode_r, Action::ShelfToggleMode));
+
+        if !self.paths.is_empty() {
+            let clr_r = RectF::new(area.right() - 72.0, area.y, 72.0, 26.0);
+            p.fill_rounded_rect(clr_r, 8.0, theme.card_bg);
+            p.draw_text(
+                clr_r,
+                i18n::t(lang, "shelf.clear"),
+                11.0,
+                FontWeight::Medium,
+                theme.subtext,
+                TextAlign::Center,
+            );
+            hits.push(HitRegion::new(clr_r, Action::ShelfClear));
+        }
+
+        if self.paths.is_empty() {
+            let drop_r = RectF::new(area.x, area.y + 38.0, area.w, area.h - 42.0);
+            p.fill_rounded_rect(drop_r, 14.0, theme.card_bg);
+            p.stroke_rounded_rect(drop_r, 14.0, 1.2, theme.border);
+            icons::draw_icon(
+                p,
+                Icon::Shelf,
+                RectF::new(drop_r.cx() - 18.0, drop_r.cy() - 28.0, 36.0, 36.0),
+                theme.accent,
+            );
+            p.draw_text(
+                RectF::new(drop_r.x + 16.0, drop_r.cy() + 14.0, drop_r.w - 32.0, 22.0),
+                i18n::t(lang, "shelf.empty"),
+                12.0,
+                FontWeight::Regular,
+                theme.subtext,
+                TextAlign::Center,
+            );
+            return;
+        }
+
+        let mut y = area.y + 36.0;
+        for (idx, path) in self.paths.iter().enumerate() {
+            if y + 36.0 > area.bottom() {
+                break;
+            }
+            let row = RectF::new(area.x, y, area.w, 33.0);
+            p.fill_rounded_rect(row, 9.0, theme.card_bg);
+
+            let icon = file_icon(path);
+            let badge = RectF::new(row.x + 8.0, row.y + 6.0, 21.0, 21.0);
+            p.fill_rounded_rect(badge, 6.0, theme.accent.scale_alpha(0.22));
+            icons::draw_icon(p, icon, badge.inset(3.0), theme.accent);
+
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("item");
+            let size_str = std::fs::metadata(path)
+                .map(|m| format_bytes(m.len()))
+                .unwrap_or_else(|_| "Staged".to_string());
+            p.draw_text(
+                RectF::new(row.x + 36.0, row.y + 3.0, row.w - 150.0, 16.0),
+                name,
+                12.0,
+                FontWeight::SemiBold,
+                theme.text,
+                TextAlign::Left,
+            );
+            p.draw_text(
+                RectF::new(row.x + 36.0, row.y + 18.0, row.w - 150.0, 13.0),
+                &format!("{}  •  {}", size_str, path.display()),
+                9.5,
+                FontWeight::Regular,
+                theme.subtext,
+                TextAlign::Left,
+            );
+            hits.push(HitRegion::new(
+                RectF::new(row.x, row.y, row.w - 60.0, row.h),
+                Action::ShelfOpenItem(idx),
+            ));
+
+            let cp_r = RectF::new(row.right() - 52.0, row.y + 6.0, 21.0, 21.0);
+            icons::draw_icon(p, Icon::Copy, cp_r.inset(3.0), theme.subtext);
+            hits.push(HitRegion::new(cp_r, Action::ShelfCopyItem(idx)));
+
+            let del_r = RectF::new(row.right() - 26.0, row.y + 6.0, 21.0, 21.0);
+            icons::draw_icon(p, Icon::Close, del_r.inset(4.0), theme.subtext);
+            hits.push(HitRegion::new(del_r, Action::ShelfRemoveItem(idx)));
+
+            y += 38.0;
+        }
+    }
+
+    fn on_action(&mut self, action: &Action, _ctx: &mut PanelCtx) -> bool {
+        match action {
+            Action::ShelfToggleMode => {
+                self.move_mode = !self.move_mode;
+                self.save();
+                true
+            }
+            Action::ShelfOpenItem(idx) => {
+                if let Some(p) = self.paths.get(*idx).cloned() {
+                    desktop::open_target(&p.display().to_string());
+                    if self.move_mode {
+                        self.paths.remove(*idx);
+                        self.save();
+                    }
+                }
+                true
+            }
+            Action::ShelfCopyItem(idx) => {
+                if let Some(p) = self.paths.get(*idx) {
+                    copy_to_system_clipboard(&p.display().to_string());
+                }
+                true
+            }
+            Action::ShelfRemoveItem(idx) => {
+                if *idx < self.paths.len() {
+                    self.paths.remove(*idx);
+                    self.save();
+                }
+                true
+            }
+            Action::ShelfClear => {
+                self.paths.clear();
+                self.save();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn file_icon(path: &std::path::Path) -> Icon {
+    if path.is_dir() {
+        return Icon::Folder;
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") => Icon::Image,
+        Some("mp3" | "wav" | "flac" | "ogg" | "m4a") => Icon::Audio,
+        Some("mp4" | "mkv" | "webm" | "mov") => Icon::Video,
+        _ => Icon::Doc,
+    }
+}
+
+fn format_bytes(b: u64) -> String {
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}

@@ -1,0 +1,114 @@
+<div align="center">
+
+# linux-perch
+
+**A lightweight Dynamic Island and optional glass dock for Linux (Wayland & X11). Pure Rust, zero GTK/WebView.**
+
+[![CI](https://github.com/umutderler66/linux-perch/actions/workflows/ci.yml/badge.svg)](https://github.com/umutderler66/linux-perch/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Pure Rust](https://img.shields.io/badge/Rust-Pure%20Rust-orange)
+![Wayland & X11](https://img.shields.io/badge/Display-Wayland%20%7C%20X11-2be4ea)
+
+[English](README.md) · [Türkçe](README.tr.md)
+
+<br>
+
+![Closed Dynamic Island](docs/screenshots/closed.png)
+
+</div>
+
+`linux-perch` sits cleanly at the top edge of your Linux desktop as a compact hanging notch (or floating pill) showing the time, date, or currently playing track. Hover or click to expand into 15 built-in panels — music with wavy seek & synced lyrics, app/math search, AI shortcuts, calendar & natural-language reminders, todos, notes, weather/drives/timer, wallpapers, screenshots & local converter, file shelf, `/proc` task manager, screen time, clipboard history, notifications, and quick system controls — plus an optional **Glass Dock**.
+
+- **Pure Rust & tiny.** Compiles to a single ~8.4 MB stripped release binary with zero GTK, Qt, Electron, or WebView runtime dependencies (`tiny-skia` + `cosmic-text` + `smithay-client-toolkit` + `x11rb` + `zbus`).
+- **Dual Wayland + X11.** Automatically uses `zwlr_layer_shell_v1` on Wayland compositors and falls back transparently to X11 (EWMH + ARGB + XShape click-through).
+- **Private by design.** No account, no telemetry. All data stays locally in `~/.config/linux-perch/` and `~/.local/share/linux-perch/`.
+- **Bilingual (EN / TR).** Automatic locale detection and live switching between English and Türkçe, including natural-language reminders in both languages.
+
+---
+
+## Showcase
+
+| | |
+|---|---|
+| **Music (MPRIS2 + LRCLIB)** — album art, wavy animated seek bar, volume, and optional synced lyrics.<br>![Music](docs/screenshots/music.png) | **Quick Controls** — PipeWire/PulseAudio volume, backlight brightness, battery, Wi-Fi, Bluetooth, Airplane, Night Light, Power Saver, DND.<br>![Controls](docs/screenshots/controls.png) |
+| **Calendar & Reminders** — natural-language reminders in EN & TR (`"call mum 6pm"`, `"yarın 14:30 toplantı"`, `"10 dk sonra çay"`) + `.ics` feeds.<br>![Calendar](docs/screenshots/calendar.png) | **Search & Calculator** — `.desktop` fuzzy app launcher, built-in math evaluator (`sqrt`, `sin`, `cos`, `^`), home files, web query.<br>![Search](docs/screenshots/search.png) |
+| **Widgets** — Open-Meteo weather, mounted drives, and countdown timer with live collapsed pill indicator.<br>![Widgets](docs/screenshots/widgets.png) | **Task Manager (`/proc`)** — zero-dependency CPU & RAM Catmull-Rom sparklines, sortable process list, and `SIGTERM` end task.<br>![Task Manager](docs/screenshots/taskmgr.png) |
+| **Clipboard History** — up to 200 items via `wl-paste`/`xclip`/`xsel`, pin/unpin, instant search filter.<br>![Clipboard](docs/screenshots/clipboard.png) | **Notifications** — unified feed with unread badge count on the collapsed pill.<br>![Notifications](docs/screenshots/notifications.png) |
+| **File Shelf** — drag-and-drop paths via Wayland `wl_data_device`, Copy/Move mode toggle.<br>![File Shelf](docs/screenshots/shelf.png) | **OSD Popups** — compact volume, brightness, mic, Caps Lock, battery, and reminder pills.<br>![OSD Popup](docs/screenshots/popup.png) |
+
+### Optional Glass Dock
+
+Enable `[dock] enabled = true` in `config.toml`, toggle it inside Settings, or launch with `--dock`:
+
+![Glass Dock](docs/screenshots/dock.png)
+
+---
+
+## Desktop & Compositor Support
+
+| Environment | Protocol | Status | Notes |
+|---|---|---|---|
+| **Hyprland, Sway, Niri, River, Wayfire** | Wayland (`wlr-layer-shell`) | Full support | Overlay/Top layers, click-through `wl_surface` input region, exclusive zone |
+| **KDE Plasma 6 (Wayland)** | Wayland (`wlr-layer-shell`) | Full support | Supports `zwlr_layer_shell_v1` natively |
+| **COSMIC** | Wayland (`wlr-layer-shell`) | Full support | Native layer-shell support |
+| **i3, bspwm, Openbox, XFCE, Cinnamon, MATE, KDE X11, Ubuntu X11** | X11 (`x11rb` + EWMH + XShape) | Full support | ARGB transparency, XRandR primary monitor, XShape click-through, fullscreen/maximize dodge |
+| **GNOME Wayland (Mutter)** | XWayland fallback | Fallback | GNOME Mutter does not implement `zwlr_layer_shell_v1`; `--backend auto` falls back cleanly to XWayland/X11 |
+
+---
+
+## Installation
+
+### Quick Build & Install Script
+
+Requires Rust (`rustup`) and `libxkbcommon-dev` (`libxkbcommon-devel` on Fedora, `libxkbcommon` on Arch):
+
+```bash
+# Ubuntu / Debian
+sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+
+git clone https://github.com/umutderler66/linux-perch.git
+cd linux-perch
+./packaging/install.sh            # installs ~/.local/bin/linux-perch & .desktop entry
+./packaging/install.sh --systemd  # also enables systemd --user service
+```
+
+### Manual Cargo Build
+
+```bash
+cargo build --release
+./target/release/linux-perch --dock
+```
+
+---
+
+## CLI Flags
+
+| Flag | Description |
+|---|---|
+| `--backend auto\|wayland\|x11\|headless` | Force a display backend (`auto` tries Wayland first, then X11) |
+| `--dock` / `--no-dock` | Override `[dock] enabled` for this session |
+| `--settings` | Launch expanded directly on the Settings tab |
+| `--check-env` | Print diagnostics (DE, Wayland/X11, MPRIS players, battery, CLI utilities) |
+| `--print-default-config` | Print default `config.toml` |
+| `--screenshots <DIR>` | Render all 12 showcase PNGs headlessly into `<DIR>` |
+| `--install-autostart` / `--uninstall-autostart` | Manage `~/.config/autostart/linux-perch.desktop` |
+| `--smoke-exit-ms <MS>` | Clean timed exit for headless/Xvfb CI smoke tests |
+
+---
+
+## What Goes Online
+
+`linux-perch` makes **zero** background requests by default. External hosts are contacted only when you invoke or enable a specific feature (details in [PRIVACY.md](PRIVACY.md)):
+
+| Feature | Service | Trigger |
+|---|---|---|
+| Weather widget | Open-Meteo (`open-meteo.com`) | Opening Widgets or clicking Refresh |
+| Synced lyrics (off by default) | LRCLIB (`lrclib.net`) | Enabling `music.synced_lyrics = true` |
+| Wallpapers Refresh | Picsum (`picsum.photos`) | Clicking Refresh inside Wallpapers |
+| Calendar Feeds | Your `.ics` link | Populating `[calendar] ics_feeds` |
+
+---
+
+## Attribution & License
+
+Inspired by [Rover1218/PixelPerch](https://github.com/Rover1218/PixelPerch) (MIT). Clean-room implementation for Linux. See [NOTICE.md](NOTICE.md) and [LICENSE](LICENSE) (MIT).

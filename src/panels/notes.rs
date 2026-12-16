@@ -1,0 +1,202 @@
+//! Notes tab: auto-saved multi-line quick scratchpad.
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{self, ThemeColors};
+use crate::geometry::RectF;
+use crate::i18n::{self, Lang};
+use crate::panels::clipboard::copy_to_system_clipboard;
+use crate::panels::{Key, Panel, PanelCtx, PanelId};
+use crate::storage;
+use crate::ui::hit::{Action, HitRegion};
+use crate::ui::icons::{self, Icon};
+use crate::ui::painter::{FontWeight, Painter, TextAlign};
+use crate::ui::text_input::TextBox;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct NotesData {
+    text: String,
+}
+
+pub struct NotesPanel {
+    pub editor: TextBox,
+}
+
+impl Default for NotesPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NotesPanel {
+    pub fn new() -> Self {
+        let data: NotesData = storage::read_json(&config::data_dir().join("notes.json"));
+        Self {
+            editor: TextBox::with_text(data.text),
+        }
+    }
+
+    fn save(&self) {
+        let _ = storage::write_json_atomic(
+            &config::data_dir().join("notes.json"),
+            &NotesData {
+                text: self.editor.text.clone(),
+            },
+        );
+    }
+}
+
+impl Panel for NotesPanel {
+    fn id(&self) -> PanelId {
+        PanelId::Notes
+    }
+
+    fn on_open(&mut self, _ctx: &mut PanelCtx) {
+        self.editor.focused = true;
+    }
+
+    fn on_close(&mut self, _ctx: &mut PanelCtx) {
+        self.editor.focused = false;
+        self.save();
+    }
+
+    fn draw(
+        &mut self,
+        p: &mut Painter,
+        area: RectF,
+        theme: &ThemeColors,
+        lang: Lang,
+        hits: &mut Vec<HitRegion>,
+    ) {
+        let box_r = RectF::new(area.x, area.y, area.w, area.h - 32.0);
+        p.fill_rounded_rect(box_r, 12.0, theme.card_bg);
+        p.stroke_rounded_rect(
+            box_r,
+            12.0,
+            1.0,
+            if self.editor.focused {
+                theme.accent.scale_alpha(0.7)
+            } else {
+                theme.border
+            },
+        );
+        let text_r = box_r.inset(12.0);
+        if self.editor.text.is_empty() {
+            p.draw_text_wrapped(
+                text_r,
+                i18n::t(lang, "notes.placeholder"),
+                12.5,
+                FontWeight::Regular,
+                theme.subtext,
+                TextAlign::Left,
+            );
+        } else {
+            let shown = if self.editor.focused {
+                format!("{}|", self.editor.text)
+            } else {
+                self.editor.text.clone()
+            };
+            p.draw_text_wrapped(
+                text_r,
+                &shown,
+                12.5,
+                FontWeight::Regular,
+                theme.text,
+                TextAlign::Left,
+            );
+        }
+        hits.push(HitRegion::new(box_r, Action::NotesFocus));
+
+        // Footer bar
+        let foot_y = box_r.bottom() + 6.0;
+        let chars = self.editor.text.chars().count();
+        p.draw_text(
+            RectF::new(area.x + 4.0, foot_y + 2.0, 160.0, 20.0),
+            &format!("{chars} {}", i18n::t(lang, "notes.chars")),
+            11.0,
+            FontWeight::Regular,
+            theme.subtext,
+            TextAlign::Left,
+        );
+
+        let clear_r = RectF::new(area.right() - 74.0, foot_y, 74.0, 24.0);
+        let copy_r = RectF::new(clear_r.x - 82.0, foot_y, 74.0, 24.0);
+        p.fill_rounded_rect(copy_r, 7.0, theme.card_bg);
+        p.fill_rounded_rect(clear_r, 7.0, theme.card_bg);
+        icons::draw_icon(
+            p,
+            Icon::Copy,
+            RectF::new(copy_r.x + 8.0, copy_r.y + 5.0, 14.0, 14.0),
+            theme.accent,
+        );
+        p.draw_text(
+            RectF::new(copy_r.x + 24.0, copy_r.y + 2.0, copy_r.w - 28.0, 20.0),
+            i18n::t(lang, "notes.copy"),
+            11.0,
+            FontWeight::Medium,
+            theme.text,
+            TextAlign::Left,
+        );
+        icons::draw_icon(
+            p,
+            Icon::Trash,
+            RectF::new(clear_r.x + 8.0, clear_r.y + 5.0, 14.0, 14.0),
+            theme.subtext,
+        );
+        p.draw_text(
+            RectF::new(clear_r.x + 24.0, clear_r.y + 2.0, clear_r.w - 28.0, 20.0),
+            i18n::t(lang, "notes.clear"),
+            11.0,
+            FontWeight::Medium,
+            theme.text,
+            TextAlign::Left,
+        );
+        hits.push(HitRegion::new(copy_r, Action::NotesCopy));
+        hits.push(HitRegion::new(clear_r, Action::NotesClear));
+    }
+
+    fn on_action(&mut self, action: &Action, _ctx: &mut PanelCtx) -> bool {
+        match action {
+            Action::NotesFocus => {
+                self.editor.focused = true;
+                true
+            }
+            Action::NotesCopy => {
+                copy_to_system_clipboard(&self.editor.text);
+                true
+            }
+            Action::NotesClear => {
+                self.editor.clear();
+                self.save();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_char(&mut self, ch: char, _ctx: &mut PanelCtx) -> bool {
+        self.editor.insert_char(ch);
+        self.save();
+        true
+    }
+
+    fn on_key(&mut self, key: Key, _ctx: &mut PanelCtx) -> bool {
+        match key {
+            Key::Backspace => {
+                self.editor.backspace();
+                self.save();
+                true
+            }
+            Key::Enter => {
+                self.editor.insert_newline();
+                self.save();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn holds_open(&self) -> bool {
+        self.editor.focused && !self.editor.text.is_empty()
+    }
+}
