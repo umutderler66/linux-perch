@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::config::{DockEdge, IdleMode, Shape};
+use crate::config::{DockEdge, DockHide, IdleMode, Shape};
 use crate::geometry::RectF;
 use crate::panels::PanelId;
 
@@ -66,10 +66,12 @@ pub enum Action {
     ToolsScreenshotArea,
     ToolsScreenshotWindow,
     ToolsScreenshotFull,
+    ToolsPickFile,
     ToolsConvertFormat(String),
 
     // Shelf
     ShelfToggleMode,
+    ShelfPickFiles,
     ShelfOpenItem(usize),
     ShelfCopyItem(usize),
     ShelfRemoveItem(usize),
@@ -126,6 +128,8 @@ pub enum Action {
     SettingsToggleDock,
     SettingsSetDockEdge(DockEdge),
     SettingsToggleDockFloating,
+    SettingsToggleHideSystemBar,
+    SettingsSetDockHide(DockHide),
     SettingsToggleSyncedLyrics,
 
     // Dock
@@ -133,6 +137,8 @@ pub enum Action {
     DockSearch,
     DockLaunchApp(usize),
     DockClock,
+    DockOpenControls,
+    DockToggleMic,
 }
 
 #[derive(Clone, Debug)]

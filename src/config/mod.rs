@@ -464,6 +464,10 @@ pub const DEFAULT_PANELS: [&str; 15] = [
     "controls",
 ];
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockCfg {
@@ -471,6 +475,8 @@ pub struct DockCfg {
     pub edge: DockEdge,
     pub floating: bool,
     pub hide: DockHide,
+    #[serde(default = "default_true")]
+    pub hide_system_bar: bool,
     pub icon_size: f32,
     pub zoom_scale: f32,
     pub show_clock: bool,
@@ -486,6 +492,7 @@ impl Default for DockCfg {
             edge: DockEdge::Bottom,
             floating: true,
             hide: DockHide::Never,
+            hide_system_bar: true,
             icon_size: 40.0,
             zoom_scale: 1.38,
             show_clock: true,

@@ -370,6 +370,14 @@ impl Panel for SearchPanel {
                 self.query.move_right();
                 true
             }
+            Key::Home => {
+                self.query.home();
+                true
+            }
+            Key::End => {
+                self.query.end();
+                true
+            }
             Key::Up => {
                 self.selected_row = self.selected_row.saturating_sub(1);
                 true
@@ -390,13 +398,25 @@ impl Panel for SearchPanel {
                 }
                 false
             }
-            Key::Escape => {
+            Key::Paste => {
+                if let Some(clip) = crate::panels::clipboard::read_system_clipboard() {
+                    self.query.insert_str(&clip);
+                    self.update_results();
+                    return true;
+                }
+                false
+            }
+            Key::SelectAll | Key::Escape => {
                 self.query.clear();
                 self.update_results();
                 true
             }
             _ => false,
         }
+    }
+
+    fn wants_keyboard(&self) -> bool {
+        self.query.focused
     }
 
     fn holds_open(&self) -> bool {
@@ -418,7 +438,7 @@ fn quick_home_files(query: &str, max_items: usize) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        for e in entries.flatten() {
+        for e in entries.flatten().take(150) {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
             if name.starts_with('.') {
                 continue;

@@ -18,7 +18,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev xvfb
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev xvfb
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

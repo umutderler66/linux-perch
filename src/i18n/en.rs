@@ -84,12 +84,14 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "tools.fullscreen" => "Full Screen",
         "tools.convert" => "Local Converter",
         "tools.pick_file" => "Drop or pick a file to convert locally",
+        "tools.pick_btn" => "Pick file",
         "tools.converted" => "Saved next to original",
 
         // File Shelf
         "shelf.copy" => "Copy",
         "shelf.move" => "Move",
-        "shelf.empty" => "Drop files onto the island to keep them here",
+        "shelf.add" => "+ Add",
+        "shelf.empty" => "Drop files onto the island or click + Add",
         "shelf.clear" => "Clear",
 
         // Task Manager
@@ -128,6 +130,8 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "ctrl.on" => "On",
         "ctrl.off" => "Off",
         "ctrl.unavailable" => "Unavailable",
+        "ctrl.scanning" => "Scanning…",
+        "ctrl.empty" => "Nothing found",
 
         // Popups
         "popup.volume" => "Volume",
@@ -154,9 +158,11 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.theme" => "Theme",
         "set.opacity" => "Opacity",
         "set.idle" => "Closed display",
-        "set.dock_enable" => "Enable Glass Dock",
+        "set.dock_enable" => "Glass Dock",
         "set.dock_edge" => "Dock edge",
         "set.dock_floating" => "Floating dock",
+        "set.hide_sysbar" => "Hide system bar",
+        "set.dock_hide" => "Auto-hide dock",
         "set.version" => "Version",
         "set.data_dir" => "Config & data stored locally",
         _ => return None,

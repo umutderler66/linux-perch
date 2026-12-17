@@ -177,17 +177,30 @@ pub fn resolve_icon_path(icon: &str) -> Option<PathBuf> {
     if direct.is_absolute() && direct.is_file() {
         return Some(direct);
     }
-    let bases = [
-        "/usr/share/icons/hicolor/48x48/apps",
-        "/usr/share/icons/hicolor/64x64/apps",
-        "/usr/share/icons/hicolor/128x128/apps",
-        "/usr/share/icons/Adwaita/48x48/apps",
-        "/usr/share/icons/breeze/apps/48",
-        "/usr/share/pixmaps",
+    let mut bases: Vec<PathBuf> = vec![
+        "/usr/share/icons/Yaru/48x48/apps".into(),
+        "/usr/share/icons/Yaru/64x64/apps".into(),
+        "/usr/share/icons/Yaru/128x128/apps".into(),
+        "/usr/share/icons/Yaru/256x256/apps".into(),
+        "/usr/share/icons/Papirus/48x48/apps".into(),
+        "/usr/share/icons/Papirus/64x64/apps".into(),
+        "/usr/share/icons/hicolor/48x48/apps".into(),
+        "/usr/share/icons/hicolor/64x64/apps".into(),
+        "/usr/share/icons/hicolor/128x128/apps".into(),
+        "/usr/share/icons/hicolor/256x256/apps".into(),
+        "/usr/share/icons/Adwaita/48x48/apps".into(),
+        "/usr/share/icons/breeze/apps/48".into(),
+        "/usr/share/pixmaps".into(),
+        "/var/lib/snapd/desktop/icons".into(),
     ];
+    if let Some(data_dir) = dirs::data_local_dir() {
+        bases.push(data_dir.join("icons/hicolor/48x48/apps"));
+        bases.push(data_dir.join("icons/hicolor/128x128/apps"));
+        bases.push(data_dir.join("icons"));
+    }
     for base in bases {
         for ext in ["png", "jpg"] {
-            let p = Path::new(base).join(format!("{icon}.{ext}"));
+            let p = base.join(format!("{icon}.{ext}"));
             if p.is_file() {
                 return Some(p);
             }
@@ -245,15 +258,24 @@ pub fn autostart_path() -> PathBuf {
 }
 
 pub fn install_autostart() -> Result<PathBuf, String> {
+    install_autostart_with_dock(false)
+}
+
+pub fn install_autostart_with_dock(with_dock: bool) -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "linux-perch".to_string());
+    let exec_line = if with_dock {
+        format!("{exe} --dock")
+    } else {
+        exe
+    };
     let path = autostart_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=LinuxPerch\nComment=Dynamic Island and Glass Dock for Linux\nExec={exe}\nTerminal=false\nCategories=Utility;\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=LinuxPerch\nComment=Dynamic Island and Glass Dock for Linux\nExec={exec_line}\nTerminal=false\nCategories=Utility;\nX-GNOME-Autostart-enabled=true\n"
     );
     fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
@@ -286,7 +308,7 @@ pub fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
     out
 }
 
-fn percent_decode(input: &str) -> String {
+pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

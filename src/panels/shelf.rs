@@ -1,15 +1,17 @@
-//! File Shelf tab: remembers dropped paths with Copy/Move mode and quick actions.
+//! File Shelf tab: remembers dropped or picked paths with Copy/Move mode and quick actions.
 
 use std::path::PathBuf;
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Rgba, ThemeColors};
+use crate::events::AppEvent;
 use crate::geometry::RectF;
 use crate::i18n::{self, Lang};
 use crate::panels::clipboard::copy_to_system_clipboard;
 use crate::panels::{Panel, PanelCtx, PanelId};
-use crate::platform::desktop;
+use crate::platform::desktop::{self, command_exists};
 use crate::storage;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
@@ -84,7 +86,7 @@ impl Panel for ShelfPanel {
         lang: Lang,
         hits: &mut Vec<HitRegion>,
     ) {
-        // Header row: Copy / Move toggle + Clear
+        // Header row: Copy / Move toggle + Add + Clear
         let mode_r = RectF::new(area.x, area.y, 148.0, 26.0);
         p.fill_rounded_rect(mode_r, 8.0, theme.card_bg);
         let half = mode_r.w * 0.5;
@@ -120,6 +122,18 @@ impl Panel for ShelfPanel {
             TextAlign::Center,
         );
         hits.push(HitRegion::new(mode_r, Action::ShelfToggleMode));
+
+        let add_r = RectF::new(mode_r.right() + 8.0, area.y, 72.0, 26.0);
+        p.fill_rounded_rect(add_r, 8.0, theme.card_bg);
+        p.draw_text(
+            add_r,
+            i18n::t(lang, "shelf.add"),
+            11.0,
+            FontWeight::SemiBold,
+            theme.accent,
+            TextAlign::Center,
+        );
+        hits.push(HitRegion::new(add_r, Action::ShelfPickFiles));
 
         if !self.paths.is_empty() {
             let clr_r = RectF::new(area.right() - 72.0, area.y, 72.0, 26.0);
@@ -206,11 +220,24 @@ impl Panel for ShelfPanel {
         }
     }
 
-    fn on_action(&mut self, action: &Action, _ctx: &mut PanelCtx) -> bool {
+    fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
         match action {
             Action::ShelfToggleMode => {
                 self.move_mode = !self.move_mode;
                 self.save();
+                true
+            }
+            Action::ShelfPickFiles => {
+                let tx = ctx.tx.clone();
+                std::thread::Builder::new()
+                    .name("shelf-pick".into())
+                    .spawn(move || {
+                        let picked = pick_multiple_files();
+                        if !picked.is_empty() {
+                            tx.send(AppEvent::ShelfFilesPicked(picked));
+                        }
+                    })
+                    .ok();
                 true
             }
             Action::ShelfOpenItem(idx) => {
@@ -244,6 +271,44 @@ impl Panel for ShelfPanel {
             _ => false,
         }
     }
+
+    fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
+        if let AppEvent::ShelfFilesPicked(paths) = event {
+            self.add_paths(paths.clone());
+            return true;
+        }
+        false
+    }
+}
+
+fn pick_multiple_files() -> Vec<PathBuf> {
+    if command_exists("zenity")
+        && let Ok(out) = Command::new("zenity")
+            .args(["--file-selection", "--multiple", "--separator=\n"])
+            .output()
+        && out.status.success()
+    {
+        return String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect();
+    }
+    if command_exists("kdialog")
+        && let Ok(out) = Command::new("kdialog")
+            .args(["--getopenfilename", "--multiple", "--separate-output"])
+            .output()
+        && out.status.success()
+    {
+        return String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect();
+    }
+    Vec::new()
 }
 
 fn file_icon(path: &std::path::Path) -> Icon {

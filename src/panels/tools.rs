@@ -1,15 +1,18 @@
-//! Tools tab: native Linux screenshot triggers and local non-destructive file converter.
+//! Tools tab: native Linux/GNOME D-Bus screenshot triggers, file picker, and async local file converter.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use chrono::Local;
 
 use crate::config::ThemeColors;
+use crate::events::AppEvent;
 use crate::geometry::RectF;
 use crate::i18n::{self, Lang};
 use crate::panels::{Panel, PanelCtx, PanelId};
-use crate::platform::desktop::command_exists;
+use crate::platform::dbus;
+use crate::platform::desktop::{command_exists, detect_desktop_env};
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
@@ -111,6 +114,18 @@ impl Panel for ToolsPanel {
             TextAlign::Left,
         );
 
+        let pick_r = RectF::new(conv_card.right() - 96.0, conv_card.y + 7.0, 84.0, 22.0);
+        p.fill_rounded_rect(pick_r, 7.0, theme.card_hover);
+        p.draw_text(
+            pick_r,
+            i18n::t(lang, "tools.pick_btn"),
+            10.5,
+            FontWeight::SemiBold,
+            theme.accent,
+            TextAlign::Center,
+        );
+        hits.push(HitRegion::new(pick_r, Action::ToolsPickFile));
+
         let sub = self
             .status
             .as_deref()
@@ -168,29 +183,51 @@ impl Panel for ToolsPanel {
     fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
         match action {
             Action::ToolsScreenshotArea => {
-                self.status = Some(take_screenshot("area"));
+                spawn_screenshot("area", ctx.tx.clone());
+                self.status = Some("Capturing area…".into());
                 true
             }
             Action::ToolsScreenshotWindow => {
-                self.status = Some(take_screenshot("window"));
+                spawn_screenshot("window", ctx.tx.clone());
+                self.status = Some("Capturing window…".into());
                 true
             }
             Action::ToolsScreenshotFull => {
-                self.status = Some(take_screenshot("full"));
+                spawn_screenshot("full", ctx.tx.clone());
+                self.status = Some("Capturing screen…".into());
+                true
+            }
+            Action::ToolsPickFile => {
+                let tx = ctx.tx.clone();
+                std::thread::Builder::new()
+                    .name("tools-pick".into())
+                    .spawn(move || {
+                        if let Some(p) = pick_single_file() {
+                            tx.send(AppEvent::ToolsFilePicked(p));
+                        }
+                    })
+                    .ok();
                 true
             }
             Action::ToolsConvertFormat(ext) => {
-                if let Some(src) = &self.staged_file {
-                    match convert_file(src, ext) {
-                        Ok(out) => {
-                            self.status = Some(format!(
-                                "{}: {}",
-                                i18n::t(ctx.lang, "tools.converted"),
-                                out.file_name().and_then(|s| s.to_str()).unwrap_or("")
-                            ));
-                        }
-                        Err(e) => self.status = Some(e),
-                    }
+                if let Some(src) = self.staged_file.clone() {
+                    let ext_s = ext.clone();
+                    let tx = ctx.tx.clone();
+                    let prefix = i18n::t(ctx.lang, "tools.converted").to_string();
+                    self.status = Some(format!("Converting to .{ext_s}…"));
+                    std::thread::Builder::new()
+                        .name("tools-convert".into())
+                        .spawn(move || {
+                            let msg = match convert_file(&src, &ext_s) {
+                                Ok(out) => format!(
+                                    "{prefix}: {}",
+                                    out.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                                ),
+                                Err(e) => e,
+                            };
+                            tx.send(AppEvent::ToolsStatus(msg));
+                        })
+                        .ok();
                     return true;
                 }
                 false
@@ -198,6 +235,55 @@ impl Panel for ToolsPanel {
             _ => false,
         }
     }
+
+    fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
+        match event {
+            AppEvent::ToolsStatus(msg) => {
+                self.status = Some(msg.clone());
+                true
+            }
+            AppEvent::ToolsFilePicked(path) => {
+                self.set_staged_file(path.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn spawn_screenshot(mode: &'static str, tx: crate::events::EventSender) {
+    std::thread::Builder::new()
+        .name("screenshot".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let res = take_screenshot(mode);
+            tx.send(AppEvent::ToolsStatus(res));
+        })
+        .ok();
+}
+
+fn pick_single_file() -> Option<PathBuf> {
+    if command_exists("zenity")
+        && let Ok(out) = Command::new("zenity")
+            .args(["--file-selection", "--title=Select file"])
+            .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if command_exists("kdialog")
+        && let Ok(out) = Command::new("kdialog").arg("--getopenfilename").output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    None
 }
 
 fn take_screenshot(mode: &str) -> String {
@@ -209,6 +295,13 @@ fn take_screenshot(mode: &str) -> String {
     let out = dir.join(format!("shot-{ts}.png"));
     let out_s = out.display().to_string();
 
+    let de = detect_desktop_env().to_ascii_lowercase();
+    if (de.contains("gnome") || de.contains("ubuntu"))
+        && let Ok(true) = dbus::take_gnome_screenshot_dbus(mode, &out_s)
+    {
+        return out_s;
+    }
+
     if command_exists("grim") {
         if mode == "area" && command_exists("slurp") {
             let geom = Command::new("slurp").output().ok();
@@ -216,11 +309,34 @@ fn take_screenshot(mode: &str) -> String {
                 && g.status.success()
             {
                 let region = String::from_utf8_lossy(&g.stdout).trim().to_string();
-                let _ = Command::new("grim").args(["-g", &region, &out_s]).spawn();
-                return out_s;
+                let st = Command::new("grim")
+                    .args(["-g", &region, &out_s])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if st.is_ok_and(|s| s.success()) {
+                    return out_s;
+                }
             }
         }
-        let _ = Command::new("grim").arg(&out_s).spawn();
+        let st = Command::new("grim")
+            .arg(&out_s)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if st.is_ok_and(|s| s.success()) {
+            return out_s;
+        }
+    }
+    if command_exists("spectacle") {
+        let flag = match mode {
+            "area" => "-r",
+            "window" => "-a",
+            _ => "-f",
+        };
+        let _ = Command::new("spectacle")
+            .args(["-b", flag, "-o", &out_s])
+            .status();
         return out_s;
     }
     if command_exists("gnome-screenshot") {
@@ -231,18 +347,7 @@ fn take_screenshot(mode: &str) -> String {
         };
         let _ = Command::new("gnome-screenshot")
             .args([flag, &out_s])
-            .spawn();
-        return out_s;
-    }
-    if command_exists("spectacle") {
-        let flag = match mode {
-            "area" => "-r",
-            "window" => "-a",
-            _ => "-f",
-        };
-        let _ = Command::new("spectacle")
-            .args(["-b", flag, "-o", &out_s])
-            .spawn();
+            .status();
         return out_s;
     }
     if command_exists("scrot") {
@@ -252,10 +357,18 @@ fn take_screenshot(mode: &str) -> String {
         } else if mode == "window" {
             cmd.arg("-u");
         }
-        let _ = cmd.arg(&out_s).spawn();
+        let _ = cmd.arg(&out_s).status();
         return out_s;
     }
-    "No screenshot tool (grim/spectacle/gnome-screenshot/scrot)".to_string()
+    if command_exists("import") {
+        let mut cmd = Command::new("import");
+        if mode == "full" {
+            cmd.args(["-window", "root"]);
+        }
+        let _ = cmd.arg(&out_s).status();
+        return out_s;
+    }
+    "No screenshot tool (GNOME D-Bus / grim / spectacle / scrot / import)".to_string()
 }
 
 /// Generates a non-overwriting destination path next to `src`.

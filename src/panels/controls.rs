@@ -1,11 +1,12 @@
-//! Quick Controls tab: PipeWire/PulseAudio volume, backlight brightness, Wi-Fi, Bluetooth,
-//! Airplane mode, Night Light, Power Saver, and Do Not Disturb.
+//! Quick Controls tab: asynchronous PipeWire/PulseAudio volume, backlight/XRandR brightness,
+//! Wi-Fi, Bluetooth, Airplane mode, Night Light, Power Saver, and Do Not Disturb.
 
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::{Rgba, ThemeColors};
-use crate::events::AppEvent;
+use crate::events::{AppEvent, EventSender};
 use crate::geometry::RectF;
 use crate::i18n::{self, Lang};
 use crate::panels::{Panel, PanelCtx, PanelId};
@@ -22,13 +23,57 @@ pub enum ControlsSubPage {
     Bluetooth,
 }
 
+/// Snapshot collected on a background worker thread (never blocks UI redraws).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlsSnapshot {
+    pub volume: f32,
+    pub muted: bool,
+    pub sink_label: String,
+    pub mic_muted: bool,
+    pub brightness: f32,
+    pub has_brightness: bool,
+    pub has_sysfs_backlight: bool,
+    pub battery: Option<BatteryInfo>,
+    pub wifi_on: bool,
+    pub wifi_ssid: String,
+    pub bt_on: bool,
+    pub airplane: bool,
+    pub night_light: bool,
+    pub energy_saver: bool,
+    pub dnd: bool,
+}
+
+impl Default for ControlsSnapshot {
+    fn default() -> Self {
+        Self {
+            volume: 0.62,
+            muted: false,
+            sink_label: "Speakers".into(),
+            mic_muted: false,
+            brightness: 1.0,
+            has_brightness: false,
+            has_sysfs_backlight: false,
+            battery: None,
+            wifi_on: true,
+            wifi_ssid: "Wi-Fi".into(),
+            bt_on: false,
+            airplane: false,
+            night_light: false,
+            energy_saver: false,
+            dnd: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ControlsState {
     pub volume: f32,
     pub muted: bool,
     pub sink_label: String,
+    pub mic_muted: bool,
     pub brightness: f32,
     pub has_brightness: bool,
+    pub has_sysfs_backlight: bool,
     pub battery: Option<BatteryInfo>,
     pub wifi_on: bool,
     pub wifi_ssid: String,
@@ -47,8 +92,10 @@ impl Default for ControlsState {
             volume: 0.62,
             muted: false,
             sink_label: "Speakers".into(),
-            brightness: 0.80,
+            mic_muted: false,
+            brightness: 1.0,
             has_brightness: false,
+            has_sysfs_backlight: false,
             battery: None,
             wifi_on: true,
             wifi_ssid: "Wi-Fi".into(),
@@ -67,8 +114,12 @@ pub struct ControlsPanel {
     pub state: ControlsState,
     pub subpage: ControlsSubPage,
     pub page: usize,
+    pub wifi_scanning: bool,
+    pub bt_scanning: bool,
     vol_track: RectF,
     bright_track: RectF,
+    last_vol_cmd: Instant,
+    last_bright_cmd: Instant,
 }
 
 impl Default for ControlsPanel {
@@ -79,12 +130,17 @@ impl Default for ControlsPanel {
 
 impl ControlsPanel {
     pub fn new() -> Self {
+        let past = Instant::now() - Duration::from_secs(10);
         Self {
             state: ControlsState::default(),
             subpage: ControlsSubPage::Main,
             page: 0,
+            wifi_scanning: false,
+            bt_scanning: false,
             vol_track: RectF::default(),
             bright_track: RectF::default(),
+            last_vol_cmd: past,
+            last_bright_cmd: past,
         }
     }
 
@@ -93,8 +149,10 @@ impl ControlsPanel {
             volume: 0.62,
             muted: false,
             sink_label: "Speakers".into(),
+            mic_muted: false,
             brightness: 0.80,
             has_brightness: true,
+            has_sysfs_backlight: true,
             battery: Some(BatteryInfo {
                 percent: 84,
                 charging: false,
@@ -115,23 +173,36 @@ impl ControlsPanel {
         };
     }
 
-    pub fn refresh_now(&mut self) {
-        if let Some((vol, muted)) = read_audio_volume() {
-            self.state.volume = vol;
-            self.state.muted = muted;
+    pub fn apply_snapshot(&mut self, snap: ControlsSnapshot) {
+        self.state.volume = snap.volume;
+        self.state.muted = snap.muted;
+        if !snap.sink_label.is_empty() {
+            self.state.sink_label = snap.sink_label;
         }
-        if let Some(b) = read_brightness() {
-            self.state.brightness = b;
-            self.state.has_brightness = true;
-        }
-        self.state.battery = dbus::read_battery();
-        if let Some((on, ssid)) = read_wifi_status() {
-            self.state.wifi_on = on;
-            self.state.wifi_ssid = ssid;
-        }
-        if let Some(bt) = read_bluetooth_powered() {
-            self.state.bt_on = bt;
-        }
+        self.state.mic_muted = snap.mic_muted;
+        self.state.brightness = snap.brightness;
+        self.state.has_brightness = snap.has_brightness;
+        self.state.has_sysfs_backlight = snap.has_sysfs_backlight;
+        self.state.battery = snap.battery;
+        self.state.wifi_on = snap.wifi_on;
+        self.state.wifi_ssid = snap.wifi_ssid;
+        self.state.bt_on = snap.bt_on;
+        self.state.airplane = snap.airplane;
+        self.state.night_light = snap.night_light;
+        self.state.energy_saver = snap.energy_saver;
+        self.state.dnd = snap.dnd;
+    }
+
+    pub fn spawn_refresh(&self, tx: EventSender) {
+        std::thread::Builder::new()
+            .name("ctrl-refresh".into())
+            .spawn(move || {
+                let mut conn = None;
+                let mut check_upower = true;
+                let snap = collect_controls_snapshot(&mut conn, &mut check_upower);
+                tx.send(AppEvent::ControlsLoaded(snap));
+            })
+            .ok();
     }
 
     pub fn volume_fraction_at(&self, x: f32) -> Option<f32> {
@@ -156,8 +227,8 @@ impl Panel for ControlsPanel {
         PanelId::Controls
     }
 
-    fn on_open(&mut self, _ctx: &mut PanelCtx) {
-        self.refresh_now();
+    fn on_open(&mut self, ctx: &mut PanelCtx) {
+        self.spawn_refresh(ctx.tx.clone());
     }
 
     fn draw(
@@ -176,7 +247,7 @@ impl Panel for ControlsPanel {
         let col_gap = 14.0;
         let left_w = (area.w * 0.43).max(200.0);
         let right_x = area.x + left_w + col_gap;
-        let right_w = area.right() - right_x - 14.0;
+        let right_w = area.right() - right_x - 6.0;
 
         // Volume card
         let vol_card = RectF::new(area.x, area.y, left_w, 102.0);
@@ -441,11 +512,6 @@ impl Panel for ControlsPanel {
                 TextAlign::Center,
             );
         }
-
-        // Page dots
-        let dot_x = area.right() - 4.0;
-        p.fill_circle(dot_x, area.cy() - 8.0, 3.0, Rgba::WHITE);
-        p.fill_circle(dot_x, area.cy() + 6.0, 3.0, theme.subtext.scale_alpha(0.5));
     }
 
     fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
@@ -453,7 +519,10 @@ impl Panel for ControlsPanel {
             Action::CtrlSetVolume(v) => {
                 self.state.volume = v.clamp(0.0, 1.0);
                 self.state.muted = false;
-                set_audio_volume(self.state.volume);
+                if self.last_vol_cmd.elapsed() >= Duration::from_millis(60) {
+                    self.last_vol_cmd = Instant::now();
+                    set_audio_volume(self.state.volume);
+                }
                 true
             }
             Action::CtrlToggleMute => {
@@ -463,7 +532,10 @@ impl Panel for ControlsPanel {
             }
             Action::CtrlSetBrightness(v) => {
                 self.state.brightness = v.clamp(0.05, 1.0);
-                set_brightness(self.state.brightness);
+                if self.last_bright_cmd.elapsed() >= Duration::from_millis(60) {
+                    self.last_bright_cmd = Instant::now();
+                    set_brightness(self.state.brightness, self.state.has_sysfs_backlight);
+                }
                 true
             }
             Action::CtrlToggleWifi => {
@@ -472,13 +544,22 @@ impl Panel for ControlsPanel {
                 true
             }
             Action::CtrlOpenWifiPage => {
-                self.state.wifi_networks = list_wifi_networks();
+                self.wifi_scanning = true;
                 self.subpage = ControlsSubPage::Wifi;
+                let tx = ctx.tx.clone();
+                std::thread::Builder::new()
+                    .name("wifi-scan".into())
+                    .spawn(move || {
+                        let nets = list_wifi_networks();
+                        tx.send(AppEvent::WifiNetworksLoaded(nets));
+                    })
+                    .ok();
                 true
             }
             Action::CtrlConnectWifi(ssid) => {
                 connect_wifi(ssid);
                 self.state.wifi_ssid = ssid.clone();
+                self.state.wifi_on = true;
                 self.subpage = ControlsSubPage::Main;
                 true
             }
@@ -488,8 +569,16 @@ impl Panel for ControlsPanel {
                 true
             }
             Action::CtrlOpenBtPage => {
-                self.state.bt_devices = list_bt_devices();
+                self.bt_scanning = true;
                 self.subpage = ControlsSubPage::Bluetooth;
+                let tx = ctx.tx.clone();
+                std::thread::Builder::new()
+                    .name("bt-scan".into())
+                    .spawn(move || {
+                        let devs = list_bt_devices();
+                        tx.send(AppEvent::BtDevicesLoaded(devs));
+                    })
+                    .ok();
                 true
             }
             Action::CtrlConnectBt(mac) => {
@@ -514,7 +603,7 @@ impl Panel for ControlsPanel {
             }
             Action::CtrlToggleDnd => {
                 self.state.dnd = !self.state.dnd;
-                let _ = ctx;
+                set_dnd(self.state.dnd);
                 true
             }
             Action::CtrlBackMain => {
@@ -525,12 +614,28 @@ impl Panel for ControlsPanel {
         }
     }
 
-    fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
-        if matches!(event, AppEvent::ControlsRefreshed) {
-            self.refresh_now();
-            return true;
+    fn on_event(&mut self, event: &AppEvent, ctx: &mut PanelCtx) -> bool {
+        match event {
+            AppEvent::ControlsRefreshed => {
+                self.spawn_refresh(ctx.tx.clone());
+                false
+            }
+            AppEvent::ControlsLoaded(snap) => {
+                self.apply_snapshot(snap.clone());
+                true
+            }
+            AppEvent::WifiNetworksLoaded(nets) => {
+                self.wifi_scanning = false;
+                self.state.wifi_networks = nets.clone();
+                true
+            }
+            AppEvent::BtDevicesLoaded(devs) => {
+                self.bt_scanning = false;
+                self.state.bt_devices = devs.clone();
+                true
+            }
+            _ => false,
         }
-        false
     }
 }
 
@@ -578,6 +683,22 @@ impl ControlsPanel {
         let mut y = area.y + 38.0;
         match self.subpage {
             ControlsSubPage::Wifi => {
+                if self.state.wifi_networks.is_empty() {
+                    let msg = if self.wifi_scanning {
+                        i18n::t(lang, "ctrl.scanning")
+                    } else {
+                        i18n::t(lang, "ctrl.empty")
+                    };
+                    p.draw_text(
+                        RectF::new(area.x, y + 24.0, area.w, 22.0),
+                        msg,
+                        12.0,
+                        FontWeight::Regular,
+                        theme.subtext,
+                        TextAlign::Center,
+                    );
+                    return;
+                }
                 for (ssid, active) in &self.state.wifi_networks {
                     if y + 32.0 > area.bottom() {
                         break;
@@ -611,6 +732,22 @@ impl ControlsPanel {
                 }
             }
             ControlsSubPage::Bluetooth => {
+                if self.state.bt_devices.is_empty() {
+                    let msg = if self.bt_scanning {
+                        i18n::t(lang, "ctrl.scanning")
+                    } else {
+                        i18n::t(lang, "ctrl.empty")
+                    };
+                    p.draw_text(
+                        RectF::new(area.x, y + 24.0, area.w, 22.0),
+                        msg,
+                        12.0,
+                        FontWeight::Regular,
+                        theme.subtext,
+                        TextAlign::Center,
+                    );
+                    return;
+                }
                 for (mac, name, connected) in &self.state.bt_devices {
                     if y + 32.0 > area.bottom() {
                         break;
@@ -652,7 +789,74 @@ impl ControlsPanel {
     }
 }
 
+/// Collects system audio, brightness, battery, Wi-Fi, BT, Night Light, power profile, and DND state off the UI thread.
+pub fn collect_controls_snapshot(
+    upower_conn: &mut Option<zbus::blocking::Connection>,
+    check_upower: &mut bool,
+) -> ControlsSnapshot {
+    let mut snap = ControlsSnapshot::default();
+    if let Some((vol, muted, label)) = read_audio_state() {
+        snap.volume = vol;
+        snap.muted = muted;
+        if !label.is_empty() {
+            snap.sink_label = label;
+        }
+    }
+    if let Some(mic_muted) = read_mic_muted() {
+        snap.mic_muted = mic_muted;
+    }
+    if let Some(b) = read_sysfs_brightness() {
+        snap.brightness = b;
+        snap.has_brightness = true;
+        snap.has_sysfs_backlight = true;
+    } else if std::env::var_os("DISPLAY").is_some()
+        && command_exists("xrandr")
+        && let Some(b) = read_xrandr_brightness()
+    {
+        snap.brightness = b;
+        snap.has_brightness = true;
+        snap.has_sysfs_backlight = false;
+    }
+    snap.battery = dbus::read_battery_cached(upower_conn, check_upower);
+    if let Some((on, ssid)) = read_wifi_status_fast() {
+        snap.wifi_on = on;
+        snap.wifi_ssid = ssid;
+    }
+    if let Some((bt_on, airplane)) = read_rfkill_radios() {
+        snap.bt_on = bt_on;
+        snap.airplane = airplane;
+    }
+    if let Some(nl) = read_night_light() {
+        snap.night_light = nl;
+    }
+    if let Some(saver) = read_power_saver() {
+        snap.energy_saver = saver;
+    }
+    if let Some(dnd) = read_dnd() {
+        snap.dnd = dnd;
+    }
+    snap
+}
+
+fn run_detached(prog: &'static str, args: Vec<String>) {
+    std::thread::Builder::new()
+        .name("ctrl-cmd".into())
+        .spawn(move || {
+            let _ = Command::new(prog)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        })
+        .ok();
+}
+
 pub fn read_audio_volume() -> Option<(f32, bool)> {
+    read_audio_state().map(|(v, m, _)| (v, m))
+}
+
+fn read_audio_state() -> Option<(f32, bool, String)> {
     if command_exists("wpctl")
         && let Ok(out) = Command::new("wpctl")
             .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
@@ -664,7 +868,8 @@ pub fn read_audio_volume() -> Option<(f32, bool)> {
         if let Some(val_s) = txt.split_whitespace().nth(1)
             && let Ok(v) = val_s.parse::<f32>()
         {
-            return Some((v.clamp(0.0, 1.0), muted));
+            let label = read_wpctl_sink_label().unwrap_or_else(|| "Speakers".to_string());
+            return Some((v.clamp(0.0, 1.0), muted, label));
         }
     }
     if command_exists("pactl")
@@ -674,13 +879,60 @@ pub fn read_audio_volume() -> Option<(f32, bool)> {
         && out.status.success()
     {
         let txt = String::from_utf8_lossy(&out.stdout);
+        let muted = Command::new("pactl")
+            .args(["get-sink-mute", "@DEFAULT_SINK@"])
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("yes"));
         for tok in txt.split_whitespace() {
             if let Some(pct_s) = tok.strip_suffix('%')
                 && let Ok(p) = pct_s.parse::<f32>()
             {
-                return Some(((p / 100.0).clamp(0.0, 1.0), false));
+                return Some(((p / 100.0).clamp(0.0, 1.0), muted, "Audio".into()));
             }
         }
+    }
+    None
+}
+
+fn read_wpctl_sink_label() -> Option<String> {
+    let out = Command::new("wpctl")
+        .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for key in ["node.nick =", "node.description =", "alsa.card_name ="] {
+        for line in text.lines() {
+            if let Some(idx) = line.find(key) {
+                let raw = line[idx + key.len()..].trim().trim_matches('"');
+                if !raw.is_empty() {
+                    return Some(raw.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_mic_muted() -> Option<bool> {
+    if command_exists("wpctl")
+        && let Ok(out) = Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            .output()
+        && out.status.success()
+    {
+        return Some(String::from_utf8_lossy(&out.stdout).contains("[MUTED]"));
+    }
+    if command_exists("pactl")
+        && let Ok(out) = Command::new("pactl")
+            .args(["get-source-mute", "@DEFAULT_SOURCE@"])
+            .output()
+        && out.status.success()
+    {
+        return Some(String::from_utf8_lossy(&out.stdout).contains("yes"));
     }
     None
 }
@@ -688,31 +940,70 @@ pub fn read_audio_volume() -> Option<(f32, bool)> {
 pub fn set_audio_volume(vol: f32) {
     let v = vol.clamp(0.0, 1.0);
     if command_exists("wpctl") {
-        let _ = Command::new("wpctl")
-            .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{v:.2}")])
-            .spawn();
+        run_detached(
+            "wpctl",
+            vec![
+                "set-volume".into(),
+                "@DEFAULT_AUDIO_SINK@".into(),
+                format!("{v:.2}"),
+            ],
+        );
     } else if command_exists("pactl") {
         let pct = (v * 100.0).round() as u32;
-        let _ = Command::new("pactl")
-            .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")])
-            .spawn();
+        run_detached(
+            "pactl",
+            vec![
+                "set-sink-volume".into(),
+                "@DEFAULT_SINK@".into(),
+                format!("{pct}%"),
+            ],
+        );
     }
 }
 
 pub fn set_audio_mute(muted: bool) {
     let val = if muted { "1" } else { "0" };
     if command_exists("wpctl") {
-        let _ = Command::new("wpctl")
-            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", val])
-            .spawn();
+        run_detached(
+            "wpctl",
+            vec!["set-mute".into(), "@DEFAULT_AUDIO_SINK@".into(), val.into()],
+        );
     } else if command_exists("pactl") {
-        let _ = Command::new("pactl")
-            .args(["set-sink-mute", "@DEFAULT_SINK@", val])
-            .spawn();
+        run_detached(
+            "pactl",
+            vec!["set-sink-mute".into(), "@DEFAULT_SINK@".into(), val.into()],
+        );
+    }
+}
+
+pub fn set_mic_mute(muted: bool) {
+    let val = if muted { "1" } else { "0" };
+    if command_exists("wpctl") {
+        run_detached(
+            "wpctl",
+            vec![
+                "set-mute".into(),
+                "@DEFAULT_AUDIO_SOURCE@".into(),
+                val.into(),
+            ],
+        );
+    } else if command_exists("pactl") {
+        run_detached(
+            "pactl",
+            vec![
+                "set-source-mute".into(),
+                "@DEFAULT_SOURCE@".into(),
+                val.into(),
+            ],
+        );
     }
 }
 
 pub fn read_brightness() -> Option<f32> {
+    read_sysfs_brightness()
+}
+
+fn read_sysfs_brightness() -> Option<f32> {
     if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
         for e in entries.flatten() {
             let p = e.path();
@@ -729,16 +1020,58 @@ pub fn read_brightness() -> Option<f32> {
     None
 }
 
-pub fn set_brightness(val: f32) {
-    if command_exists("brightnessctl") {
+fn read_xrandr_brightness() -> Option<f32> {
+    let out = Command::new("xrandr").arg("--verbose").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(rest) = line.trim().strip_prefix("Brightness:")
+            && let Ok(v) = rest.trim().parse::<f32>()
+        {
+            return Some(v.clamp(0.30, 1.0));
+        }
+    }
+    Some(1.0)
+}
+
+pub fn set_brightness(val: f32, has_sysfs_backlight: bool) {
+    if has_sysfs_backlight && command_exists("brightnessctl") {
         let pct = (val.clamp(0.05, 1.0) * 100.0).round() as u32;
-        let _ = Command::new("brightnessctl")
-            .args(["set", &format!("{pct}%")])
-            .spawn();
+        run_detached("brightnessctl", vec!["set".into(), format!("{pct}%")]);
+        return;
+    }
+    if std::env::var_os("DISPLAY").is_some() && command_exists("xrandr") {
+        let gamma_b = val.clamp(0.30, 1.0);
+        std::thread::Builder::new()
+            .name("xrandr-bright".into())
+            .spawn(move || {
+                if let Ok(out) = Command::new("xrandr").arg("--query").output() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    for line in s.lines() {
+                        if let Some((name, rest)) = line.split_once(" connected")
+                            && !rest.is_empty()
+                        {
+                            let _ = Command::new("xrandr")
+                                .args([
+                                    "--output",
+                                    name.trim(),
+                                    "--brightness",
+                                    &format!("{gamma_b:.2}"),
+                                ])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                    }
+                }
+            })
+            .ok();
     }
 }
 
-fn read_wifi_status() -> Option<(bool, String)> {
+/// Non-scanning Wi-Fi status check (uses `nmcli dev` instead of slow `nmcli dev wifi list`).
+fn read_wifi_status_fast() -> Option<(bool, String)> {
     if !command_exists("nmcli") {
         return None;
     }
@@ -750,14 +1083,17 @@ fn read_wifi_status() -> Option<(bool, String)> {
     let mut ssid = "Wi-Fi".to_string();
     if on
         && let Ok(act) = Command::new("nmcli")
-            .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+            .args(["-t", "-f", "TYPE,STATE,CONNECTION", "dev"])
             .output()
     {
         for line in String::from_utf8_lossy(&act.stdout).lines() {
-            if let Some(name) = line.strip_prefix("yes:")
-                && !name.is_empty()
+            let mut parts = line.splitn(3, ':');
+            if let (Some(ty), Some(st), Some(conn)) = (parts.next(), parts.next(), parts.next())
+                && ty == "wifi"
+                && st == "connected"
+                && !conn.is_empty()
             {
-                ssid = name.to_string();
+                ssid = conn.to_string();
                 break;
             }
         }
@@ -765,11 +1101,85 @@ fn read_wifi_status() -> Option<(bool, String)> {
     Some((on, ssid))
 }
 
+/// Fast sysfs radio check reading `/sys/class/rfkill` (zero subprocess spawns).
+fn read_rfkill_radios() -> Option<(bool, bool)> {
+    let entries = fs::read_dir("/sys/class/rfkill").ok()?;
+    let mut any_radio = false;
+    let mut all_soft_blocked = true;
+    let mut bt_found = false;
+    let mut bt_on = false;
+
+    for e in entries.flatten() {
+        let p = e.path();
+        let Ok(ty) = fs::read_to_string(p.join("type")) else {
+            continue;
+        };
+        let Ok(soft) = fs::read_to_string(p.join("soft")) else {
+            continue;
+        };
+        let blocked = soft.trim() == "1";
+        any_radio = true;
+        if !blocked {
+            all_soft_blocked = false;
+        }
+        if ty.trim() == "bluetooth" {
+            bt_found = true;
+            if !blocked {
+                bt_on = true;
+            }
+        }
+    }
+    if !any_radio {
+        return None;
+    }
+    let _ = bt_found;
+    Some((bt_on, all_soft_blocked))
+}
+
+fn read_night_light() -> Option<bool> {
+    if !command_exists("gsettings") {
+        return None;
+    }
+    let out = Command::new("gsettings")
+        .args([
+            "get",
+            "org.gnome.settings-daemon.plugins.color",
+            "night-light-enabled",
+        ])
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+fn read_power_saver() -> Option<bool> {
+    if !command_exists("powerprofilesctl") {
+        return None;
+    }
+    let out = Command::new("powerprofilesctl").arg("get").output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim() == "power-saver")
+}
+
+fn read_dnd() -> Option<bool> {
+    if !command_exists("gsettings") {
+        return None;
+    }
+    let out = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.notifications", "show-banners"])
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim() == "false")
+}
+
 fn set_wifi_enabled(on: bool) {
     if command_exists("nmcli") {
-        let _ = Command::new("nmcli")
-            .args(["radio", "wifi", if on { "on" } else { "off" }])
-            .spawn();
+        run_detached(
+            "nmcli",
+            vec![
+                "radio".into(),
+                "wifi".into(),
+                if on { "on" } else { "off" }.into(),
+            ],
+        );
     }
 }
 
@@ -797,25 +1207,24 @@ fn list_wifi_networks() -> Vec<(String, bool)> {
 
 fn connect_wifi(ssid: &str) {
     if command_exists("nmcli") {
-        let _ = Command::new("nmcli")
-            .args(["dev", "wifi", "connect", ssid])
-            .spawn();
+        run_detached(
+            "nmcli",
+            vec![
+                "dev".into(),
+                "wifi".into(),
+                "connect".into(),
+                ssid.to_string(),
+            ],
+        );
     }
-}
-
-fn read_bluetooth_powered() -> Option<bool> {
-    if !command_exists("bluetoothctl") {
-        return None;
-    }
-    let out = Command::new("bluetoothctl").arg("show").output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).contains("Powered: yes"))
 }
 
 fn set_bluetooth_powered(on: bool) {
     if command_exists("bluetoothctl") {
-        let _ = Command::new("bluetoothctl")
-            .args(["power", if on { "on" } else { "off" }])
-            .spawn();
+        run_detached(
+            "bluetoothctl",
+            vec!["power".into(), if on { "on" } else { "off" }.into()],
+        );
     }
 }
 
@@ -839,41 +1248,61 @@ fn list_bt_devices() -> Vec<(String, String, bool)> {
 
 fn connect_bt(mac: &str) {
     if command_exists("bluetoothctl") {
-        let _ = Command::new("bluetoothctl").args(["connect", mac]).spawn();
+        run_detached("bluetoothctl", vec!["connect".into(), mac.to_string()]);
     }
 }
 
 fn set_airplane(on: bool) {
     if command_exists("rfkill") {
-        let _ = Command::new("rfkill")
-            .args([if on { "block" } else { "unblock" }, "all"])
-            .spawn();
+        run_detached(
+            "rfkill",
+            vec![if on { "block" } else { "unblock" }.into(), "all".into()],
+        );
     }
 }
 
 fn set_night_light(on: bool) {
     if command_exists("gsettings") {
-        let _ = Command::new("gsettings")
-            .args([
-                "set",
-                "org.gnome.settings-daemon.plugins.color",
-                "night-light-enabled",
-                if on { "true" } else { "false" },
-            ])
-            .spawn();
+        run_detached(
+            "gsettings",
+            vec![
+                "set".into(),
+                "org.gnome.settings-daemon.plugins.color".into(),
+                "night-light-enabled".into(),
+                if on { "true" } else { "false" }.into(),
+            ],
+        );
     } else if command_exists("redshift") {
         if on {
-            let _ = Command::new("redshift").args(["-O", "4200"]).spawn();
+            run_detached("redshift", vec!["-O".into(), "4200".into()]);
         } else {
-            let _ = Command::new("redshift").arg("-x").spawn();
+            run_detached("redshift", vec!["-x".into()]);
         }
     }
 }
 
 fn set_power_saver(on: bool) {
     if command_exists("powerprofilesctl") {
-        let _ = Command::new("powerprofilesctl")
-            .args(["set", if on { "power-saver" } else { "balanced" }])
-            .spawn();
+        run_detached(
+            "powerprofilesctl",
+            vec![
+                "set".into(),
+                if on { "power-saver" } else { "balanced" }.into(),
+            ],
+        );
+    }
+}
+
+fn set_dnd(on: bool) {
+    if command_exists("gsettings") {
+        run_detached(
+            "gsettings",
+            vec![
+                "set".into(),
+                "org.gnome.desktop.notifications".into(),
+                "show-banners".into(),
+                if on { "false" } else { "true" }.into(),
+            ],
+        );
     }
 }

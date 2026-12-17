@@ -1,11 +1,13 @@
-//! Notes tab: auto-saved multi-line quick scratchpad.
+//! Notes tab: auto-saved multi-line quick scratchpad with debounced disk writes.
+
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, ThemeColors};
 use crate::geometry::RectF;
 use crate::i18n::{self, Lang};
-use crate::panels::clipboard::copy_to_system_clipboard;
+use crate::panels::clipboard::{copy_to_system_clipboard, read_system_clipboard};
 use crate::panels::{Key, Panel, PanelCtx, PanelId};
 use crate::storage;
 use crate::ui::hit::{Action, HitRegion};
@@ -20,6 +22,8 @@ struct NotesData {
 
 pub struct NotesPanel {
     pub editor: TextBox,
+    dirty: bool,
+    last_edit: Instant,
 }
 
 impl Default for NotesPanel {
@@ -33,16 +37,29 @@ impl NotesPanel {
         let data: NotesData = storage::read_json(&config::data_dir().join("notes.json"));
         Self {
             editor: TextBox::with_text(data.text),
+            dirty: false,
+            last_edit: Instant::now(),
         }
     }
 
-    fn save(&self) {
-        let _ = storage::write_json_atomic(
-            &config::data_dir().join("notes.json"),
-            &NotesData {
-                text: self.editor.text.clone(),
-            },
-        );
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.last_edit = Instant::now();
+    }
+
+    pub fn flush_if_due(&mut self, force: bool) {
+        if !self.dirty {
+            return;
+        }
+        if force || self.last_edit.elapsed() >= Duration::from_secs(2) {
+            let _ = storage::write_json_atomic(
+                &config::data_dir().join("notes.json"),
+                &NotesData {
+                    text: self.editor.text.clone(),
+                },
+            );
+            self.dirty = false;
+        }
     }
 }
 
@@ -57,7 +74,7 @@ impl Panel for NotesPanel {
 
     fn on_close(&mut self, _ctx: &mut PanelCtx) {
         self.editor.focused = false;
-        self.save();
+        self.flush_if_due(true);
     }
 
     fn draw(
@@ -167,7 +184,8 @@ impl Panel for NotesPanel {
             }
             Action::NotesClear => {
                 self.editor.clear();
-                self.save();
+                self.dirty = true;
+                self.flush_if_due(true);
                 true
             }
             _ => false,
@@ -176,7 +194,7 @@ impl Panel for NotesPanel {
 
     fn on_char(&mut self, ch: char, _ctx: &mut PanelCtx) -> bool {
         self.editor.insert_char(ch);
-        self.save();
+        self.mark_dirty();
         true
     }
 
@@ -184,16 +202,58 @@ impl Panel for NotesPanel {
         match key {
             Key::Backspace => {
                 self.editor.backspace();
-                self.save();
+                self.mark_dirty();
+                true
+            }
+            Key::Delete => {
+                self.editor.delete();
+                self.mark_dirty();
+                true
+            }
+            Key::Left => {
+                self.editor.move_left();
+                true
+            }
+            Key::Right => {
+                self.editor.move_right();
+                true
+            }
+            Key::Home => {
+                self.editor.home();
+                true
+            }
+            Key::End => {
+                self.editor.end();
                 true
             }
             Key::Enter => {
                 self.editor.insert_newline();
-                self.save();
+                self.mark_dirty();
+                true
+            }
+            Key::Paste => {
+                if let Some(clip) = read_system_clipboard() {
+                    self.editor.insert_str(&clip);
+                    self.mark_dirty();
+                    return true;
+                }
+                false
+            }
+            Key::Copy => {
+                copy_to_system_clipboard(&self.editor.text);
+                true
+            }
+            Key::SelectAll => {
+                self.editor.clear();
+                self.mark_dirty();
                 true
             }
             _ => false,
         }
+    }
+
+    fn wants_keyboard(&self) -> bool {
+        self.editor.focused
     }
 
     fn holds_open(&self) -> bool {

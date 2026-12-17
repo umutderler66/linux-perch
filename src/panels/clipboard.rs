@@ -1,7 +1,8 @@
-//! Clipboard tab: 200-item history, pin/unpin, instant search filter, and one-click paste copy.
+//! Clipboard tab: 200-item history, pin/unpin, instant search filter, and non-blocking system clipboard I/O.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -114,9 +115,6 @@ impl Panel for ClipboardPanel {
 
     fn on_open(&mut self, _ctx: &mut PanelCtx) {
         self.filter.focused = true;
-        if let Some(cur) = read_system_clipboard() {
-            self.push_clip(cur);
-        }
     }
 
     fn on_close(&mut self, _ctx: &mut PanelCtx) {
@@ -311,6 +309,37 @@ impl Panel for ClipboardPanel {
                 self.filter.backspace();
                 true
             }
+            Key::Delete => {
+                self.filter.delete();
+                true
+            }
+            Key::Left => {
+                self.filter.move_left();
+                true
+            }
+            Key::Right => {
+                self.filter.move_right();
+                true
+            }
+            Key::Home => {
+                self.filter.home();
+                true
+            }
+            Key::End => {
+                self.filter.end();
+                true
+            }
+            Key::Paste => {
+                if let Some(clip) = read_system_clipboard() {
+                    self.filter.insert_str(&clip);
+                    return true;
+                }
+                false
+            }
+            Key::SelectAll => {
+                self.filter.clear();
+                true
+            }
             Key::Escape => {
                 self.filter.clear();
                 true
@@ -319,62 +348,105 @@ impl Panel for ClipboardPanel {
         }
     }
 
+    fn wants_keyboard(&self) -> bool {
+        self.filter.focused
+    }
+
     fn holds_open(&self) -> bool {
         self.filter.focused && !self.filter.text.is_empty()
     }
 }
 
+fn read_with_timeout(prog: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    if !command_exists(prog) {
+        return None;
+    }
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut buf);
+                }
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 pub fn read_system_clipboard() -> Option<String> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && command_exists("wl-paste") {
-        let out = Command::new("wl-paste").arg("--no-newline").output().ok()?;
-        if out.status.success() {
-            return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-        }
+    let timeout = Duration::from_millis(500);
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Some(s) = read_with_timeout("wl-paste", &["--no-newline"], timeout)
+    {
+        return Some(s);
     }
-    if command_exists("xclip") {
-        let out = Command::new("xclip")
-            .args(["-o", "-selection", "clipboard"])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-        }
+    if let Some(s) = read_with_timeout("xclip", &["-o", "-selection", "clipboard"], timeout) {
+        return Some(s);
     }
-    if command_exists("xsel") {
-        let out = Command::new("xsel").args(["-ob"]).output().ok()?;
-        if out.status.success() {
-            return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-        }
+    if let Some(s) = read_with_timeout("xsel", &["-ob"], timeout) {
+        return Some(s);
     }
     None
 }
 
 pub fn copy_to_system_clipboard(text: &str) {
-    let run_pipe = |cmd: &str, args: &[&str]| -> bool {
-        if !command_exists(cmd) {
-            return false;
-        }
-        if let Ok(mut child) = Command::new(cmd)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
+    let payload = text.to_string();
+    std::thread::Builder::new()
+        .name("clip-copy".into())
+        .spawn(move || {
+            let run_pipe = |cmd: &str, args: &[&str]| -> bool {
+                if !command_exists(cmd) {
+                    return false;
+                }
+                if let Ok(mut child) = Command::new(cmd)
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(payload.as_bytes());
+                    }
+                    let _ = child.wait();
+                    return true;
+                }
+                false
+            };
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() && run_pipe("wl-copy", &[]) {
+                return;
             }
-            return true;
-        }
-        false
-    };
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && run_pipe("wl-copy", &[]) {
-        return;
-    }
-    if run_pipe("xclip", &["-selection", "clipboard"]) {
-        return;
-    }
-    let _ = run_pipe("xsel", &["-ib"]);
+            if run_pipe("xclip", &["-selection", "clipboard"]) {
+                return;
+            }
+            let _ = run_pipe("xsel", &["-ib"]);
+        })
+        .ok();
 }
 
 #[allow(dead_code)]

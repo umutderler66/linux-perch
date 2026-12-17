@@ -58,23 +58,24 @@ Enable `[dock] enabled = true` in `config.toml`, toggle it inside Settings, or l
 
 ## Installation
 
-### Quick Build & Install Script
+### Automatic One-Command Install
 
-Requires Rust (`rustup`) and `libxkbcommon-dev` (`libxkbcommon-devel` on Fedora, `libxkbcommon` on Arch):
+`./install.sh` automatically installs required system packages (`apt`, `dnf`, `pacman`, `zypper`), sets up Rust (`rustup default stable`) if missing, builds the release binary, installs `~/.local/bin/linux-perch` + `.desktop` entry, and adds `~/.local/bin` to your shell `PATH`:
 
 ```bash
-# Ubuntu / Debian
-sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
-
 git clone https://github.com/umutderler66/linux-perch.git
 cd linux-perch
-./packaging/install.sh            # installs ~/.local/bin/linux-perch & .desktop entry
-./packaging/install.sh --systemd  # also enables systemd --user service
+./install.sh --dock               # install & enable Glass Dock in shortcuts
+./install.sh --dock --autostart   # also start automatically on desktop login
+./install.sh --dock --systemd     # or install/enable as a systemd --user service
+./install.sh --dock --run         # install and launch immediately in the background
+./install.sh --uninstall          # restore native desktop bar & remove installed files
 ```
 
 ### Manual Cargo Build
 
 ```bash
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libwayland-dev curl xclip scrot
 cargo build --release
 ./target/release/linux-perch --dock
 ```
@@ -87,11 +88,13 @@ cargo build --release
 |---|---|
 | `--backend auto\|wayland\|x11\|headless` | Force a display backend (`auto` tries Wayland first, then X11) |
 | `--dock` / `--no-dock` | Override `[dock] enabled` for this session |
+| `--keep-system-bar` / `--hide-system-bar` | Keep or force-hide the desktop's native dock/panel while Glass Dock is active |
+| `--restore-system-bar` | Restore any previously hidden native desktop dock/panel and exit |
 | `--settings` | Launch expanded directly on the Settings tab |
 | `--check-env` | Print diagnostics (DE, Wayland/X11, MPRIS players, battery, CLI utilities) |
 | `--print-default-config` | Print default `config.toml` |
 | `--screenshots <DIR>` | Render all 12 showcase PNGs headlessly into `<DIR>` |
-| `--install-autostart` / `--uninstall-autostart` | Manage `~/.config/autostart/linux-perch.desktop` |
+| `--install-autostart` / `--uninstall-autostart` | Manage `~/.config/autostart/linux-perch.desktop` (combine with `--dock` to autostart Glass Dock) |
 | `--smoke-exit-ms <MS>` | Clean timed exit for headless/Xvfb CI smoke tests |
 
 ---

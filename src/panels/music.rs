@@ -1,4 +1,4 @@
-//! Music tab: MPRIS2 playback, wavy seek bar, cover art, and LRCLIB synced lyrics.
+//! Music tab: MPRIS2 playback, wavy seek bar, cover art, and LRCLIB synced lyrics (all off UI thread).
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use crate::geometry::RectF;
 use crate::i18n::{self, Lang};
 use crate::panels::{LiveMusic, Panel, PanelCtx, PanelId};
 use crate::platform::dbus::{self, MprisState};
+use crate::platform::desktop::percent_decode;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
@@ -23,9 +24,10 @@ pub struct MusicPanel {
     lyrics_requested: HashSet<String>,
     lyrics_loading: bool,
     wave_phase: f32,
-    last_poll: Instant,
     seek_track: RectF,
     vol_track: RectF,
+    last_seek_cmd: Instant,
+    last_vol_cmd: Instant,
 }
 
 impl Default for MusicPanel {
@@ -36,6 +38,7 @@ impl Default for MusicPanel {
 
 impl MusicPanel {
     pub fn new() -> Self {
+        let past = Instant::now() - Duration::from_secs(10);
         Self {
             state: MprisState::default(),
             art_rgba: None,
@@ -46,9 +49,10 @@ impl MusicPanel {
             lyrics_requested: HashSet::new(),
             lyrics_loading: false,
             wave_phase: 0.0,
-            last_poll: Instant::now() - Duration::from_secs(10),
             seek_track: RectF::default(),
             vol_track: RectF::default(),
+            last_seek_cmd: past,
+            last_vol_cmd: past,
         }
     }
 
@@ -74,21 +78,44 @@ impl MusicPanel {
         self.lyrics_key = format!("{} - {}", title, artist);
     }
 
-    pub fn poll_now(&mut self, tx: &EventSender, synced_lyrics: bool) {
-        self.last_poll = Instant::now();
-        let next = dbus::read_mpris_state();
+    pub fn apply_mpris_state(
+        &mut self,
+        next: MprisState,
+        art: Option<(String, Vec<u8>, u32, u32, Rgba)>,
+        tx: &EventSender,
+        synced_lyrics: bool,
+    ) {
         let changed_track = next.title != self.state.title || next.artist != self.state.artist;
         self.state = next;
 
-        if self.state.art_url != self.art_loaded_url {
-            self.art_loaded_url = self.state.art_url.clone();
-            if self.art_loaded_url.is_empty() {
+        if self.state.art_url.is_empty() {
+            if !self.art_loaded_url.is_empty() {
+                self.art_loaded_url.clear();
                 self.art_rgba = None;
                 self.art_accent = None;
-            } else if let Some((rgba, w, h, accent)) = load_art_from_url(&self.art_loaded_url) {
-                self.art_rgba = Some((rgba, w, h));
-                self.art_accent = Some(accent);
             }
+        } else if let Some((url, rgba, w, h, accent)) = art
+            && url == self.state.art_url
+        {
+            self.art_loaded_url = url;
+            self.art_rgba = Some((rgba, w, h));
+            self.art_accent = Some(accent);
+        } else if self.state.art_url != self.art_loaded_url {
+            self.art_loaded_url = self.state.art_url.clone();
+            let url = self.art_loaded_url.clone();
+            let tx_art = tx.clone();
+            let state_snap = self.state.clone();
+            std::thread::Builder::new()
+                .name("mpris-art".into())
+                .spawn(move || {
+                    if let Some((rgba, w, h, accent)) = load_art_from_url(&url) {
+                        tx_art.send(AppEvent::MprisLoaded {
+                            state: state_snap,
+                            art: Some((url, rgba, w, h, accent)),
+                        });
+                    }
+                })
+                .ok();
         }
 
         if synced_lyrics && !self.state.title.is_empty() {
@@ -107,6 +134,32 @@ impl MusicPanel {
                     );
                 }
             }
+        }
+    }
+
+    pub fn spawn_poll(&self, tx: EventSender) {
+        let cached_url = self.art_loaded_url.clone();
+        std::thread::Builder::new()
+            .name("mpris-oneshot".into())
+            .spawn(move || {
+                let mut conn = None;
+                let state = dbus::read_mpris_state_with_conn(&mut conn);
+                let art = if !state.art_url.is_empty() && state.art_url != cached_url {
+                    load_art_from_url(&state.art_url)
+                        .map(|(rgba, w, h, accent)| (state.art_url.clone(), rgba, w, h, accent))
+                } else {
+                    None
+                };
+                tx.send(AppEvent::MprisLoaded { state, art });
+            })
+            .ok();
+    }
+
+    pub fn advance_playback(&mut self, dt_secs: f32) {
+        if self.state.playing && self.state.length_us > 0 {
+            let delta_us = (f64::from(dt_secs) * 1_000_000.0).round() as i64;
+            self.state.position_us =
+                (self.state.position_us + delta_us).clamp(0, self.state.length_us);
         }
     }
 
@@ -135,7 +188,7 @@ impl Panel for MusicPanel {
     }
 
     fn on_open(&mut self, ctx: &mut PanelCtx) {
-        self.poll_now(ctx.tx, ctx.cfg.music.synced_lyrics);
+        self.spawn_poll(ctx.tx.clone());
     }
 
     fn draw(
@@ -351,30 +404,36 @@ impl Panel for MusicPanel {
         };
         match action {
             Action::MusicPrev => {
-                dbus::mpris_call(&bus, "Previous");
-                self.poll_now(ctx.tx, ctx.cfg.music.synced_lyrics);
+                dbus::spawn_mpris_call(bus, "Previous");
+                self.spawn_poll(ctx.tx.clone());
                 true
             }
             Action::MusicPlayPause => {
-                dbus::mpris_call(&bus, "PlayPause");
+                dbus::spawn_mpris_call(bus, "PlayPause");
                 self.state.playing = !self.state.playing;
                 true
             }
             Action::MusicNext => {
-                dbus::mpris_call(&bus, "Next");
-                self.poll_now(ctx.tx, ctx.cfg.music.synced_lyrics);
+                dbus::spawn_mpris_call(bus, "Next");
+                self.spawn_poll(ctx.tx.clone());
                 true
             }
             Action::MusicSeek(t) => {
                 let target_us =
                     ((self.state.length_us.max(0) as f64) * f64::from(*t)).round() as i64;
-                dbus::mpris_set_position(&bus, target_us);
                 self.state.position_us = target_us;
+                if self.last_seek_cmd.elapsed() >= Duration::from_millis(60) {
+                    self.last_seek_cmd = Instant::now();
+                    dbus::spawn_mpris_set_position(bus, target_us);
+                }
                 true
             }
             Action::MusicVolume(v) => {
-                dbus::mpris_set_volume(&bus, f64::from(*v));
                 self.state.volume = f64::from(*v);
+                if self.last_vol_cmd.elapsed() >= Duration::from_millis(60) {
+                    self.last_vol_cmd = Instant::now();
+                    dbus::spawn_mpris_set_volume(bus, f64::from(*v));
+                }
                 true
             }
             Action::MusicToggleLyrics => {
@@ -382,7 +441,7 @@ impl Panel for MusicPanel {
                 let _ = crate::config::save_config(ctx.cfg);
                 if ctx.cfg.music.synced_lyrics {
                     self.lyrics_requested.clear();
-                    self.poll_now(ctx.tx, true);
+                    self.spawn_poll(ctx.tx.clone());
                 }
                 true
             }
@@ -393,7 +452,16 @@ impl Panel for MusicPanel {
     fn on_event(&mut self, event: &AppEvent, ctx: &mut PanelCtx) -> bool {
         match event {
             AppEvent::MprisUpdated => {
-                self.poll_now(ctx.tx, ctx.cfg.music.synced_lyrics);
+                self.spawn_poll(ctx.tx.clone());
+                false
+            }
+            AppEvent::MprisLoaded { state, art } => {
+                self.apply_mpris_state(
+                    state.clone(),
+                    art.clone(),
+                    ctx.tx,
+                    ctx.cfg.music.synced_lyrics,
+                );
                 true
             }
             AppEvent::LyricsFetched { track_key, lines } => {
@@ -471,6 +539,13 @@ pub fn parse_lrc(raw: &str) -> Vec<(u64, String)> {
     out
 }
 
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
+        .into()
+}
+
 fn spawn_lyrics_fetch(key: String, title: String, artist: String, tx: EventSender) {
     std::thread::Builder::new()
         .name("lrclib".into())
@@ -481,7 +556,8 @@ fn spawn_lyrics_fetch(key: String, title: String, artist: String, tx: EventSende
                 url_encode(&artist)
             );
             let mut lines = Vec::new();
-            if let Ok(mut resp) = ureq::get(&url).call()
+            let agent = http_agent();
+            if let Ok(mut resp) = agent.get(&url).call()
                 && let Ok(body) = resp.body_mut().read_to_string()
                 && let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
                 && let Some(synced) = json.get("syncedLyrics").and_then(|v| v.as_str())
@@ -510,11 +586,12 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-fn load_art_from_url(url: &str) -> Option<(Vec<u8>, u32, u32, Rgba)> {
+pub fn load_art_from_url(url: &str) -> Option<(Vec<u8>, u32, u32, Rgba)> {
     let bytes = if let Some(path) = url.strip_prefix("file://") {
-        std::fs::read(path).ok()?
+        std::fs::read(percent_decode(path)).ok()?
     } else if url.starts_with("http://") || url.starts_with("https://") {
-        let mut resp = ureq::get(url).call().ok()?;
+        let agent = http_agent();
+        let mut resp = agent.get(url).call().ok()?;
         resp.body_mut().read_to_vec().ok()?
     } else {
         return None;

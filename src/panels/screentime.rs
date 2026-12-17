@@ -1,6 +1,7 @@
-//! Screen Time tab: privacy-first local active app duration tracker (14-day retention).
+//! Screen Time tab: privacy-first local active app duration tracker (14-day retention, batched disk writes).
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Local};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,8 @@ struct ScreenTimeStore {
 pub struct ScreenTimePanel {
     store: ScreenTimeStore,
     pub show_week: bool,
+    dirty: bool,
+    last_flush: Instant,
 }
 
 impl Default for ScreenTimePanel {
@@ -39,12 +42,14 @@ impl ScreenTimePanel {
         Self {
             store,
             show_week: false,
+            dirty: false,
+            last_flush: Instant::now(),
         }
     }
 
     pub fn record_seconds(&mut self, app_name: &str, secs: u64) {
         let clean = app_name.trim();
-        if clean.is_empty() {
+        if clean.is_empty() || secs == 0 {
             return;
         }
         let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
@@ -55,11 +60,24 @@ impl ScreenTimePanel {
             .format("%Y-%m-%d")
             .to_string();
         self.store.days.retain(|d, _| d >= &cutoff);
-        let _ =
-            storage::write_json_atomic(&config::data_dir().join("screentime.json"), &self.store);
+        self.dirty = true;
     }
 
-    fn totals(&self) -> Vec<(String, u64)> {
+    pub fn flush_if_due(&mut self, force: bool) {
+        if !self.dirty {
+            return;
+        }
+        if force || self.last_flush.elapsed() >= Duration::from_secs(30) {
+            let _ = storage::write_json_atomic(
+                &config::data_dir().join("screentime.json"),
+                &self.store,
+            );
+            self.dirty = false;
+            self.last_flush = Instant::now();
+        }
+    }
+
+    pub fn totals(&self) -> Vec<(String, u64)> {
         let mut agg: BTreeMap<String, u64> = BTreeMap::new();
         let today = Local::now().date_naive();
         let start = if self.show_week {
@@ -86,6 +104,10 @@ impl ScreenTimePanel {
 impl Panel for ScreenTimePanel {
     fn id(&self) -> PanelId {
         PanelId::ScreenTime
+    }
+
+    fn on_open(&mut self, _ctx: &mut PanelCtx) {
+        self.flush_if_due(true);
     }
 
     fn draw(
@@ -225,6 +247,7 @@ impl Panel for ScreenTimePanel {
             }
             Action::ScreenTimeClear => {
                 self.store.days.clear();
+                self.dirty = false;
                 let _ = storage::write_json_atomic(
                     &config::data_dir().join("screentime.json"),
                     &self.store,
@@ -244,7 +267,10 @@ impl Panel for ScreenTimePanel {
     }
 }
 
-fn format_hm(secs: u64) -> String {
+pub fn format_hm(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs}s");
+    }
     let mins = secs / 60;
     if mins < 60 {
         format!("{mins}m")

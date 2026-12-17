@@ -2,15 +2,43 @@
 
 pub mod dbus;
 pub mod desktop;
+pub mod sysbar;
 pub mod wayland;
 pub mod x11;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::config::{DockEdge, Rgba};
 use crate::geometry::{RectF, RectI};
 use crate::panels::Key;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Registers SIGINT/SIGTERM/SIGHUP handlers so the loop can exit gracefully and restore the system bar.
+pub fn install_signal_handlers() {
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    // SAFETY: `handle_shutdown_signal` only performs an atomic store, which is async-signal-safe.
+    unsafe {
+        signal(SIGHUP, handle_shutdown_signal);
+        signal(SIGINT, handle_shutdown_signal);
+        signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WindowRole {
@@ -40,7 +68,7 @@ impl Default for MonitorInfo {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopWindowState {
     pub active_app: Option<String>,
     pub has_fullscreen: bool,
@@ -98,12 +126,14 @@ pub struct RenderTarget<'a> {
     pub bgra_premul: &'a [u8],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DockSurfaceSpec {
     pub edge: DockEdge,
     pub width_dip: f32,
     pub height_dip: f32,
+    pub floating: bool,
     pub reserve_space: bool,
+    pub auto_hide: bool,
 }
 
 pub trait PlatformHost {
@@ -114,6 +144,24 @@ pub trait PlatformHost {
     fn render_island(&mut self, scale: f32) -> (u32, u32, Option<RectF>, bool, Vec<u8>);
     fn render_dock(&mut self, scale: f32) -> Option<(u32, u32, Option<RectF>, Vec<u8>)>;
     fn should_quit(&self) -> bool;
+
+    fn dock_spec(&self) -> Option<DockSurfaceSpec> {
+        None
+    }
+
+    fn dock_visible(&self) -> bool {
+        true
+    }
+
+    fn take_pending_activate(&mut self) -> Option<String> {
+        None
+    }
+
+    fn is_island_hidden_fullscreen(&self) -> bool {
+        false
+    }
+
+    fn on_shutdown(&mut self) {}
 }
 
 pub fn check_env_report() -> String {
@@ -171,15 +219,22 @@ pub fn check_env_report() -> String {
         "wpctl",
         "pactl",
         "brightnessctl",
+        "xrandr",
         "nmcli",
         "bluetoothctl",
         "rfkill",
         "powerprofilesctl",
+        "gnome-extensions",
+        "gsettings",
         "wl-paste",
         "xclip",
         "grim",
         "slurp",
+        "gnome-screenshot",
         "scrot",
+        "import",
+        "zenity",
+        "kdialog",
         "ffmpeg",
         "libreoffice",
     ];

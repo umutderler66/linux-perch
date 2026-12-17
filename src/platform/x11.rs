@@ -1,15 +1,16 @@
-//! Native X11 backend using `x11rb` (XRandR, EWMH, ARGB visual, XShape click-through).
+//! Native X11 backend using `x11rb` (XRandR, EWMH, ARGB visual, XShape click-through, override_redirect overlays).
 
 use std::time::{Duration, Instant};
 
+use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    self, AtomEnum, BackPixmap, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc,
-    ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, PropMode, Rectangle,
-    VisualClass, Window, WindowClass,
+    self, AtomEnum, BackPixmap, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering,
+    ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask,
+    ImageFormat, InputFocus, PropMode, Rectangle, StackMode, VisualClass, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -19,7 +20,7 @@ use crate::geometry::{RectF, RectI};
 use crate::panels::Key;
 use crate::platform::{
     DesktopWindowState, DockSurfaceSpec, MonitorInfo, PlatformHost, PlatformInput, WindowRole,
-    sleep_frame_budget,
+    shutdown_requested, sleep_frame_budget,
 };
 
 pub struct X11RunOptions {
@@ -40,10 +41,10 @@ struct X11Atoms {
     wm_state_fullscreen: u32,
     wm_state_max_vert: u32,
     wm_state_max_horz: u32,
-    wm_strut_partial: u32,
     active_window: u32,
     client_list: u32,
     supporting_wm_check: u32,
+    resource_manager: u32,
     wm_class: u32,
 }
 
@@ -67,10 +68,10 @@ impl X11Atoms {
             wm_state_fullscreen: get(b"_NET_WM_STATE_FULLSCREEN")?,
             wm_state_max_vert: get(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
             wm_state_max_horz: get(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
-            wm_strut_partial: get(b"_NET_WM_STRUT_PARTIAL")?,
             active_window: get(b"_NET_ACTIVE_WINDOW")?,
             client_list: get(b"_NET_CLIENT_LIST")?,
             supporting_wm_check: get(b"_NET_SUPPORTING_WM_CHECK")?,
+            resource_manager: AtomEnum::RESOURCE_MANAGER.into(),
             wm_class: AtomEnum::WM_CLASS.into(),
         })
     }
@@ -80,8 +81,11 @@ struct X11Window {
     win: Window,
     gc: u32,
     depth: u8,
+    x: i16,
+    y: i16,
     width: u16,
     height: u16,
+    mapped: bool,
     last_input_rect: Option<RectF>,
 }
 
@@ -92,7 +96,7 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
     let root = screen.root;
     let atoms = X11Atoms::intern(&conn)?;
 
-    let monitor = detect_primary_monitor(&conn, screen);
+    let monitor = detect_primary_monitor(&conn, screen, &atoms);
     host.handle_input(PlatformInput::MonitorChanged(monitor.clone()));
 
     let has_ewmh_wm = conn
@@ -110,103 +114,77 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
 
     let (depth, visual_id, colormap) = choose_argb_or_root_visual(&conn, screen)?;
 
-    let island_w = opts.island_size_px.0.max(520);
-    let island_h = opts.island_size_px.1.max(260);
+    let scale = monitor.scale;
+    let island_w = ((f32::from(opts.island_size_px.0) * scale).round() as u16).max(520);
+    let island_h = ((f32::from(opts.island_size_px.1) * scale).round() as u16).max(260);
     let island_x = (monitor.rect.left + (monitor.rect.width() - i32::from(island_w)) / 2) as i16;
     let island_y = monitor.rect.top as i16;
 
+    // Always use override_redirect=true so EWMH WMs (GNOME Mutter, KWin, Openbox) never
+    // displace, clip, or shove our overlays inside _NET_WORKAREA.
     let mut island_win = create_overlay_window(
-        &conn,
-        root,
-        depth,
-        visual_id,
-        colormap,
-        island_x,
-        island_y,
-        island_w,
-        island_h,
-        !has_ewmh_wm,
+        &conn, root, depth, visual_id, colormap, island_x, island_y, island_w, island_h, true,
         &atoms,
     )?;
 
-    if opts.island_reserve_px > 0 && has_ewmh_wm {
-        set_top_strut(
-            &conn,
-            island_win.win,
-            &atoms,
-            opts.island_reserve_px,
-            monitor.rect.left as u32,
-            (monitor.rect.right - 1).max(0) as u32,
-        );
-    }
     conn.map_window(island_win.win)
         .map_err(|e| format!("map island: {e}"))?;
+    raise_window(&conn, island_win.win);
+    island_win.mapped = true;
 
-    let mut dock_win = if let Some(spec) = &opts.dock {
-        let dw = (spec.width_dip.ceil() as u16).max(120);
-        let dh = (spec.height_dip.ceil() as u16).max(40);
-        let (dx, dy) = match spec.edge {
-            DockEdge::Bottom => (
-                monitor.rect.left + (monitor.rect.width() - i32::from(dw)) / 2,
-                monitor.rect.bottom - i32::from(dh) - 10,
-            ),
-            DockEdge::Top => (
-                monitor.rect.left + (monitor.rect.width() - i32::from(dw)) / 2,
-                monitor.rect.top + 10,
-            ),
-            DockEdge::Left => (
-                monitor.rect.left + 10,
-                monitor.rect.top + (monitor.rect.height() - i32::from(dh)) / 2,
-            ),
-            DockEdge::Right => (
-                monitor.rect.right - i32::from(dw) - 10,
-                monitor.rect.top + (monitor.rect.height() - i32::from(dh)) / 2,
-            ),
-        };
-        let w = create_overlay_window(
-            &conn,
-            root,
-            depth,
-            visual_id,
-            colormap,
-            dx as i16,
-            dy as i16,
-            dw,
-            dh,
-            !has_ewmh_wm,
-            &atoms,
+    let mut last_dock_spec = opts.dock.clone().or_else(|| host.dock_spec());
+    let mut dock_win: Option<X11Window> = None;
+    if let Some(spec) = &last_dock_spec {
+        let mut w = create_dock_window(
+            &conn, root, depth, visual_id, colormap, &monitor, spec, &atoms,
         )?;
-        conn.map_window(w.win)
-            .map_err(|e| format!("map dock: {e}"))?;
-        Some(w)
-    } else {
-        None
-    };
+        if host.dock_visible() {
+            conn.map_window(w.win)
+                .map_err(|e| format!("map dock: {e}"))?;
+            raise_window(&conn, w.win);
+            w.mapped = true;
+        }
+        dock_win = Some(w);
+    }
 
     conn.flush().map_err(|e| format!("x11 flush: {e}"))?;
     log::info!(
-        "X11 backend initialized: monitor {}x{}, depth={}, ewmh_wm={}, dock={}",
+        "X11 backend initialized: monitor {}x{}, scale={:.2}, depth={}, ewmh_wm={}, dock={}",
         monitor.rect.width(),
         monitor.rect.height(),
+        monitor.scale,
         depth,
         has_ewmh_wm,
         dock_win.is_some()
     );
 
     // Initial render
-    draw_island(&conn, &mut island_win, host, monitor.scale)?;
-    if let Some(dw) = &mut dock_win {
+    let mut had_kb_focus = false;
+    let mut prev_focus: Option<Window> = None;
+    let kb_want = draw_island(&conn, &mut island_win, host, monitor.scale)?;
+    sync_keyboard_focus(
+        &conn,
+        island_win.win,
+        kb_want,
+        &mut had_kb_focus,
+        &mut prev_focus,
+    );
+    if let Some(dw) = &mut dock_win
+        && dw.mapped
+    {
         draw_dock(&conn, dw, host, monitor.scale)?;
     }
+    let _ = conn.flush();
 
     let start = Instant::now();
     let mut last_tick = start;
     let mut last_wm_poll = start - Duration::from_secs(5);
+    let mut last_desktop_state = DesktopWindowState::default();
     let keymap = load_keymap(&conn);
 
     loop {
         let frame_start = Instant::now();
-        if host.should_quit() {
+        if shutdown_requested() || host.should_quit() {
             break;
         }
         if let Some(ms) = opts.smoke_exit_ms
@@ -216,18 +194,55 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
             break;
         }
 
+        let mut force_redraw_island = false;
+        let mut force_redraw_dock = false;
+        let mut clicked_island = false;
+        let mut motion_island: Option<(f32, f32)> = None;
+        let mut motion_dock: Option<(f32, f32)> = None;
+
         while let Ok(Some(ev)) = conn.poll_for_event() {
-            handle_x11_event(
-                &ev,
-                &island_win,
-                dock_win.as_ref(),
-                monitor.scale,
-                &keymap,
-                host,
-            );
+            match &ev {
+                Event::MotionNotify(m) => {
+                    if m.event == island_win.win {
+                        motion_island =
+                            Some((f32::from(m.event_x) / scale, f32::from(m.event_y) / scale));
+                    } else if dock_win.as_ref().is_some_and(|d| d.win == m.event) {
+                        motion_dock =
+                            Some((f32::from(m.event_x) / scale, f32::from(m.event_y) / scale));
+                    }
+                    continue;
+                }
+                Event::Expose(exp) if exp.count == 0 => {
+                    if exp.window == island_win.win {
+                        force_redraw_island = true;
+                    } else if dock_win.as_ref().is_some_and(|d| d.win == exp.window) {
+                        force_redraw_dock = true;
+                    }
+                }
+                Event::ButtonPress(b) if b.event == island_win.win && b.detail == 1 => {
+                    clicked_island = true;
+                }
+                _ => {}
+            }
+            handle_x11_event(&ev, &island_win, dock_win.as_ref(), scale, &keymap, host);
         }
 
-        if last_wm_poll.elapsed() >= Duration::from_millis(500) {
+        if let Some((x, y)) = motion_island {
+            host.handle_input(PlatformInput::PointerMove {
+                role: WindowRole::Island,
+                x,
+                y,
+            });
+        }
+        if let Some((x, y)) = motion_dock {
+            host.handle_input(PlatformInput::PointerMove {
+                role: WindowRole::Dock,
+                x,
+                y,
+            });
+        }
+
+        if last_wm_poll.elapsed() >= Duration::from_millis(750) {
             last_wm_poll = Instant::now();
             let ws = poll_desktop_windows(
                 &conn,
@@ -236,30 +251,256 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
                 island_win.win,
                 dock_win.as_ref().map(|d| d.win),
             );
-            host.handle_input(PlatformInput::DesktopState(ws));
+            if ws != last_desktop_state {
+                last_desktop_state = ws.clone();
+                host.handle_input(PlatformInput::DesktopState(ws));
+            }
+        }
+
+        if let Some(target_cls) = host.take_pending_activate() {
+            activate_window_by_class(
+                &conn,
+                root,
+                &atoms,
+                &target_cls,
+                island_win.win,
+                dock_win.as_ref().map(|d| d.win),
+            );
         }
 
         let dt = (frame_start - last_tick).as_secs_f32().clamp(0.001, 0.1);
         last_tick = frame_start;
-        let changed = host.tick(dt);
+        let _ = host.tick(dt);
 
-        if changed || host.island_needs_redraw() {
-            draw_island(&conn, &mut island_win, host, monitor.scale)?;
+        // Sync monitor if dock spec changed dynamically (enabled/disabled/edge/width)
+        let cur_dock_spec = host.dock_spec();
+        if cur_dock_spec != last_dock_spec {
+            last_dock_spec = cur_dock_spec.clone();
+            match &cur_dock_spec {
+                None => {
+                    if let Some(old) = dock_win.take() {
+                        let _ = conn.unmap_window(old.win);
+                        let _ = conn.destroy_window(old.win);
+                    }
+                }
+                Some(spec) => {
+                    if let Some(dw) = &mut dock_win {
+                        let (dx, dy, dw_px, dh_px) =
+                            compute_dock_geometry(&monitor, spec, monitor.scale);
+                        if (dw.x, dw.y, dw.width, dw.height) != (dx, dy, dw_px, dh_px) {
+                            let _ = conn.configure_window(
+                                dw.win,
+                                &ConfigureWindowAux::new()
+                                    .x(i32::from(dx))
+                                    .y(i32::from(dy))
+                                    .width(u32::from(dw_px))
+                                    .height(u32::from(dh_px)),
+                            );
+                            dw.x = dx;
+                            dw.y = dy;
+                            dw.width = dw_px;
+                            dw.height = dh_px;
+                            dw.last_input_rect = None;
+                            force_redraw_dock = true;
+                        }
+                    } else if let Ok(mut w) = create_dock_window(
+                        &conn, root, depth, visual_id, colormap, &monitor, spec, &atoms,
+                    ) {
+                        if host.dock_visible() {
+                            let _ = conn.map_window(w.win);
+                            raise_window(&conn, w.win);
+                            w.mapped = true;
+                        }
+                        force_redraw_dock = true;
+                        dock_win = Some(w);
+                    }
+                }
+            }
         }
+
+        // Handle dock map/unmap visibility (fullscreen / hide on maximize)
+        let want_dock_vis = dock_win.is_some() && host.dock_visible();
         if let Some(dw) = &mut dock_win
-            && (changed || host.dock_needs_redraw())
+            && dw.mapped != want_dock_vis
+        {
+            if want_dock_vis {
+                let _ = conn.map_window(dw.win);
+                raise_window(&conn, dw.win);
+                force_redraw_dock = true;
+            } else {
+                let _ = conn.unmap_window(dw.win);
+            }
+            dw.mapped = want_dock_vis;
+        }
+
+        if force_redraw_island || host.island_needs_redraw() {
+            let want_kb = draw_island(&conn, &mut island_win, host, monitor.scale)?;
+            if clicked_island && want_kb {
+                had_kb_focus = false; // Force re-grant focus on click
+            }
+            sync_keyboard_focus(
+                &conn,
+                island_win.win,
+                want_kb,
+                &mut had_kb_focus,
+                &mut prev_focus,
+            );
+            if !host.is_island_hidden_fullscreen() {
+                raise_window(&conn, island_win.win);
+            }
+        } else if clicked_island && had_kb_focus {
+            let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, island_win.win, CURRENT_TIME);
+        }
+
+        if let Some(dw) = &mut dock_win
+            && dw.mapped
+            && (force_redraw_dock || host.dock_needs_redraw())
         {
             draw_dock(&conn, dw, host, monitor.scale)?;
         }
 
+        let _ = monitor.name.len();
         let _ = conn.flush();
         sleep_frame_budget(frame_start.elapsed(), 60);
     }
 
+    if let Some(prev) = prev_focus
+        && prev != island_win.win
+    {
+        let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, prev, CURRENT_TIME);
+    }
+    let _ = conn.unmap_window(island_win.win);
+    let _ = conn.destroy_window(island_win.win);
+    if let Some(dw) = dock_win {
+        let _ = conn.unmap_window(dw.win);
+        let _ = conn.destroy_window(dw.win);
+    }
+    let _ = conn.flush();
+
     Ok(())
 }
 
-fn detect_primary_monitor(conn: &RustConnection, screen: &xproto::Screen) -> MonitorInfo {
+fn sync_keyboard_focus(
+    conn: &RustConnection,
+    island_win: Window,
+    want_kb: bool,
+    had_kb_focus: &mut bool,
+    prev_focus: &mut Option<Window>,
+) {
+    if want_kb == *had_kb_focus {
+        return;
+    }
+    *had_kb_focus = want_kb;
+    if want_kb {
+        if let Ok(cookie) = conn.get_input_focus()
+            && let Ok(reply) = cookie.reply()
+            && reply.focus > 1
+            && reply.focus != island_win
+        {
+            *prev_focus = Some(reply.focus);
+        }
+        let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, island_win, CURRENT_TIME);
+    } else if let Some(prev) = prev_focus.take() {
+        let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, prev, CURRENT_TIME);
+    }
+}
+
+fn raise_window(conn: &RustConnection, win: Window) {
+    let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_dock_window(
+    conn: &RustConnection,
+    root: Window,
+    depth: u8,
+    visual_id: u32,
+    colormap: u32,
+    monitor: &MonitorInfo,
+    spec: &DockSurfaceSpec,
+    atoms: &X11Atoms,
+) -> Result<X11Window, String> {
+    let (dx, dy, dw, dh) = compute_dock_geometry(monitor, spec, monitor.scale);
+    create_overlay_window(
+        conn, root, depth, visual_id, colormap, dx, dy, dw, dh, true, atoms,
+    )
+}
+
+fn compute_dock_geometry(
+    monitor: &MonitorInfo,
+    spec: &DockSurfaceSpec,
+    scale: f32,
+) -> (i16, i16, u16, u16) {
+    let margin = if spec.floating {
+        (10.0 * scale).round() as i32
+    } else {
+        0
+    };
+    let dw = ((spec.width_dip * scale).ceil() as u16).max(120);
+    let dh = ((spec.height_dip * scale).ceil() as u16).max(40);
+    let (dx, dy) = match spec.edge {
+        DockEdge::Bottom => (
+            monitor.rect.left + (monitor.rect.width() - i32::from(dw)) / 2,
+            monitor.rect.bottom - i32::from(dh) - margin,
+        ),
+        DockEdge::Top => (
+            monitor.rect.left + (monitor.rect.width() - i32::from(dw)) / 2,
+            monitor.rect.top + margin,
+        ),
+        DockEdge::Left => (
+            monitor.rect.left + margin,
+            monitor.rect.top + (monitor.rect.height() - i32::from(dh)) / 2,
+        ),
+        DockEdge::Right => (
+            monitor.rect.right - i32::from(dw) - margin,
+            monitor.rect.top + (monitor.rect.height() - i32::from(dh)) / 2,
+        ),
+    };
+    (dx as i16, dy as i16, dw, dh)
+}
+
+fn detect_x11_scale(conn: &RustConnection, root: Window, atoms: &X11Atoms) -> f32 {
+    if let Ok(v) = std::env::var("GDK_SCALE")
+        && let Ok(s) = v.trim().parse::<f32>()
+        && (1.0..=3.0).contains(&s)
+    {
+        return s;
+    }
+    if let Ok(v) = std::env::var("QT_SCALE_FACTOR")
+        && let Ok(s) = v.trim().parse::<f32>()
+        && (1.0..=3.0).contains(&s)
+    {
+        return s;
+    }
+    if let Ok(cookie) = conn.get_property(
+        false,
+        root,
+        atoms.resource_manager,
+        AtomEnum::STRING,
+        0,
+        4096,
+    ) && let Ok(reply) = cookie.reply()
+    {
+        let txt = String::from_utf8_lossy(&reply.value);
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("Xft.dpi:")
+                && let Ok(dpi) = rest.trim().parse::<f32>()
+                && dpi >= 96.0
+            {
+                let factor = (dpi / 96.0).clamp(1.0, 2.5);
+                return if factor < 1.15 { 1.0 } else { factor };
+            }
+        }
+    }
+    1.0
+}
+
+fn detect_primary_monitor(
+    conn: &RustConnection,
+    screen: &xproto::Screen,
+    atoms: &X11Atoms,
+) -> MonitorInfo {
+    let scale = detect_x11_scale(conn, screen.root, atoms);
     if let Ok(cookie) = randr::get_monitors(conn, screen.root, true)
         && let Ok(reply) = cookie.reply()
         && let Some(m) = reply
@@ -276,7 +517,7 @@ fn detect_primary_monitor(conn: &RustConnection, screen: &xproto::Screen) -> Mon
                 right: i32::from(m.x) + i32::from(m.width),
                 bottom: i32::from(m.y) + i32::from(m.height),
             },
-            scale: 1.0,
+            scale,
         };
     }
 
@@ -288,7 +529,7 @@ fn detect_primary_monitor(conn: &RustConnection, screen: &xproto::Screen) -> Mon
             right: i32::from(screen.width_in_pixels),
             bottom: i32::from(screen.height_in_pixels),
         },
-        scale: 1.0,
+        scale,
     }
 }
 
@@ -391,28 +632,13 @@ fn create_overlay_window(
         win,
         gc,
         depth,
+        x,
+        y,
         width: w,
         height: h,
+        mapped: false,
         last_input_rect: None,
     })
-}
-
-fn set_top_strut(
-    conn: &RustConnection,
-    win: Window,
-    atoms: &X11Atoms,
-    top_h: u32,
-    start_x: u32,
-    end_x: u32,
-) {
-    let strut = [0, 0, top_h, 0, 0, 0, 0, 0, start_x, end_x, 0, 0];
-    let _ = conn.change_property32(
-        PropMode::REPLACE,
-        win,
-        atoms.wm_strut_partial,
-        AtomEnum::CARDINAL,
-        &strut,
-    );
 }
 
 fn apply_input_shape(conn: &RustConnection, win: &mut X11Window, rect: Option<RectF>, scale: f32) {
@@ -446,13 +672,14 @@ fn draw_island(
     win: &mut X11Window,
     host: &mut dyn PlatformHost,
     scale: f32,
-) -> Result<(), String> {
-    let (w, h, input_rect, _kb, bgra) = host.render_island(scale);
+) -> Result<bool, String> {
+    let (w, h, input_rect, want_kb, bgra) = host.render_island(scale);
     if w == 0 || h == 0 {
-        return Ok(());
+        return Ok(want_kb);
     }
     apply_input_shape(conn, win, input_rect, scale);
-    put_bgra_image(conn, win, w as u16, h as u16, &bgra)
+    put_bgra_image(conn, win, w as u16, h as u16, &bgra)?;
+    Ok(want_kb)
 }
 
 fn draw_dock(
@@ -612,8 +839,7 @@ fn handle_x11_event(
             }
         }
         Event::KeyPress(e) => {
-            let shift = (u16::from(e.state) & 1) != 0;
-            if let Some(input) = decode_x11_key(keymap, e.detail, shift) {
+            if let Some(input) = decode_x11_key(keymap, e.detail, u16::from(e.state)) {
                 host.handle_input(input);
             }
         }
@@ -633,28 +859,158 @@ fn load_keymap(conn: &RustConnection) -> (u8, u8, Vec<u32>) {
     (min, 0, Vec::new())
 }
 
-fn decode_x11_key(keymap: &(u8, u8, Vec<u32>), keycode: u8, shift: bool) -> Option<PlatformInput> {
+pub fn decode_x11_key(
+    keymap: &(u8, u8, Vec<u32>),
+    keycode: u8,
+    state: u16,
+) -> Option<PlatformInput> {
     let (min, per, syms) = keymap;
     if *per == 0 || keycode < *min {
         return None;
     }
-    let base = usize::from(keycode - *min) * usize::from(*per);
-    let idx = if shift && *per > 1 { base + 1 } else { base };
-    let sym = *syms.get(idx).or_else(|| syms.get(base))?;
+    let shift = (state & 1) != 0;
+    let caps = (state & 2) != 0;
+    let ctrl = (state & 4) != 0;
+    let mode_switch = (state & 0x80) != 0;
+    let xkb_group = usize::from((state >> 13) & 3);
+    let per_u = usize::from(*per);
+    let base = usize::from(keycode - *min) * per_u;
+
+    if ctrl {
+        let base_sym = *syms.get(base)?;
+        match base_sym {
+            0x0076 | 0x0056 => return Some(PlatformInput::Key(Key::Paste)),
+            0x0063 | 0x0043 => return Some(PlatformInput::Key(Key::Copy)),
+            0x0061 | 0x0041 => return Some(PlatformInput::Key(Key::SelectAll)),
+            _ => {}
+        }
+    }
+
+    let group = if mode_switch && xkb_group == 0 {
+        1
+    } else {
+        xkb_group
+    };
+    let effective_upper = shift ^ caps;
+    let col = group * 2 + usize::from(shift);
+    let mut sym = syms
+        .get(base + col)
+        .copied()
+        .filter(|&s| s != 0)
+        .or_else(|| {
+            if shift {
+                syms.get(base + 1).copied().filter(|&s| s != 0)
+            } else {
+                None
+            }
+        })
+        .or_else(|| syms.get(base).copied())?;
+
+    // If CapsLock is active without Shift and X11 keysym entry didn't pick uppercase, toggle case for Latin letters.
+    if caps
+        && !shift
+        && !mode_switch
+        && col == 0
+        && let Some(up) = syms.get(base + 1).copied().filter(|&s| s != 0)
+        && keysym_is_letter(sym)
+    {
+        sym = up;
+    }
+    let _ = effective_upper;
+
+    keysym_to_input(sym)
+}
+
+fn keysym_is_letter(sym: u32) -> bool {
+    matches!(
+        sym,
+        0x0061..=0x007A
+            | 0x00E0..=0x00F6
+            | 0x00F8..=0x00FE
+            | 0x01B1..=0x01BF
+            | 0x02B1..=0x02BF
+    )
+}
+
+pub fn keysym_to_input(sym: u32) -> Option<PlatformInput> {
     match sym {
         0xFF08 => Some(PlatformInput::Key(Key::Backspace)),
-        0xFFFF => Some(PlatformInput::Key(Key::Delete)),
+        0xFFFF | 0xFF9F => Some(PlatformInput::Key(Key::Delete)),
         0xFF0D | 0xFF8D => Some(PlatformInput::Key(Key::Enter)),
         0xFF1B => Some(PlatformInput::Key(Key::Escape)),
-        0xFF51 => Some(PlatformInput::Key(Key::Left)),
-        0xFF52 => Some(PlatformInput::Key(Key::Up)),
-        0xFF53 => Some(PlatformInput::Key(Key::Right)),
-        0xFF54 => Some(PlatformInput::Key(Key::Down)),
-        0xFF50 => Some(PlatformInput::Key(Key::Home)),
-        0xFF57 => Some(PlatformInput::Key(Key::End)),
+        0xFF51 | 0xFF96 => Some(PlatformInput::Key(Key::Left)),
+        0xFF52 | 0xFF97 => Some(PlatformInput::Key(Key::Up)),
+        0xFF53 | 0xFF98 => Some(PlatformInput::Key(Key::Right)),
+        0xFF54 | 0xFF99 => Some(PlatformInput::Key(Key::Down)),
+        0xFF50 | 0xFF95 => Some(PlatformInput::Key(Key::Home)),
+        0xFF57 | 0xFF9C => Some(PlatformInput::Key(Key::End)),
         0xFF09 => Some(PlatformInput::Key(Key::Tab)),
-        0x0020..=0x007E => char::from_u32(sym).map(PlatformInput::Char),
+        _ => keysym_to_char(sym).map(PlatformInput::Char),
+    }
+}
+
+pub fn keysym_to_char(sym: u32) -> Option<char> {
+    match sym {
+        // ASCII + Latin-1 printable
+        0x0020..=0x007E | 0x00A0..=0x00FF => char::from_u32(sym),
+        // Numeric keypad
+        0xFFAA => Some('*'),
+        0xFFAB => Some('+'),
+        0xFFAC => Some(','),
+        0xFFAD => Some('-'),
+        0xFFAE => Some('.'),
+        0xFFAF => Some('/'),
+        0xFFB0..=0xFFB9 => char::from_u32(b'0' as u32 + (sym - 0xFFB0)),
+        // Turkish X11 keysyms (ISO-8859-9 / Latin-5 / Latin-3)
+        0x01AA => Some('Ş'),
+        0x01BA => Some('ş'),
+        0x02A9 => Some('İ'),
+        0x02AB => Some('Ğ'),
+        0x02B9 => Some('ı'),
+        0x02BB => Some('ğ'),
+        // Direct Unicode keysyms (0x01000000 + codepoint)
+        0x0100_0000..=0x0110_FFFF => char::from_u32(sym - 0x0100_0000),
         _ => None,
+    }
+}
+
+fn activate_window_by_class(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &X11Atoms,
+    target_class: &str,
+    own_island: Window,
+    own_dock: Option<Window>,
+) {
+    let target_low = target_class.to_ascii_lowercase();
+    let Ok(c) = conn.get_property(false, root, atoms.client_list, AtomEnum::WINDOW, 0, 128) else {
+        return;
+    };
+    let Ok(reply) = c.reply() else {
+        return;
+    };
+    let Some(iter) = reply.value32() else {
+        return;
+    };
+    for w in iter {
+        if w == own_island || Some(w) == own_dock {
+            continue;
+        }
+        if let Some(cls) = read_wm_class(conn, w, atoms)
+            && cls.to_ascii_lowercase().contains(&target_low)
+        {
+            let ev =
+                ClientMessageEvent::new(32, w, atoms.active_window, [1, CURRENT_TIME, 0, 0, 0]);
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            );
+            raise_window(conn, w);
+            let _ = conn.flush();
+            break;
+        }
     }
 }
 
@@ -726,4 +1082,31 @@ fn read_wm_state(conn: &RustConnection, win: Window, atoms: &X11Atoms) -> Vec<u3
         .and_then(|c| c.reply().ok())
         .and_then(|r| r.value32().map(|it| it.collect()))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_turkish_and_unicode_keysyms() {
+        assert_eq!(keysym_to_char(0x02BB), Some('ğ'));
+        assert_eq!(keysym_to_char(0x02AB), Some('Ğ'));
+        assert_eq!(keysym_to_char(0x02B9), Some('ı'));
+        assert_eq!(keysym_to_char(0x02A9), Some('İ'));
+        assert_eq!(keysym_to_char(0x01BA), Some('ş'));
+        assert_eq!(keysym_to_char(0x01AA), Some('Ş'));
+        assert_eq!(keysym_to_char(0x00E7), Some('ç'));
+        assert_eq!(keysym_to_char(0x00F6), Some('ö'));
+        assert_eq!(keysym_to_char(0x00FC), Some('ü'));
+        assert_eq!(keysym_to_char(0x0100_20AC), Some('€'));
+        assert_eq!(keysym_to_char(0xFFB7), Some('7'));
+        assert_eq!(keysym_to_char(0xFFAA), Some('*'));
+
+        let map = (10u8, 2u8, vec![0x0076, 0x0056]);
+        assert!(matches!(
+            decode_x11_key(&map, 10, 4),
+            Some(PlatformInput::Key(Key::Paste))
+        ));
+    }
 }

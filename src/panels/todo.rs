@@ -290,13 +290,44 @@ impl Panel for TodoPanel {
                 self.input.backspace();
                 true
             }
-            Key::Enter => self.add_task(),
-            Key::Escape => {
+            Key::Delete => {
+                self.input.delete();
+                true
+            }
+            Key::Left => {
+                self.input.move_left();
+                true
+            }
+            Key::Right => {
+                self.input.move_right();
+                true
+            }
+            Key::Home => {
+                self.input.home();
+                true
+            }
+            Key::End => {
+                self.input.end();
+                true
+            }
+            Key::Paste => {
+                if let Some(clip) = crate::panels::clipboard::read_system_clipboard() {
+                    self.input.insert_str(&clip);
+                    return true;
+                }
+                false
+            }
+            Key::SelectAll | Key::Escape => {
                 self.input.clear();
                 true
             }
+            Key::Enter => self.add_task(),
             _ => false,
         }
+    }
+
+    fn wants_keyboard(&self) -> bool {
+        self.input.focused
     }
 
     fn holds_open(&self) -> bool {

@@ -45,7 +45,9 @@ use crate::config::DockEdge;
 use crate::geometry::RectF;
 use crate::panels::Key;
 use crate::platform::desktop::parse_uri_list;
-use crate::platform::{DockSurfaceSpec, PlatformHost, PlatformInput, WindowRole};
+use crate::platform::{
+    DockSurfaceSpec, PlatformHost, PlatformInput, WindowRole, shutdown_requested,
+};
 
 pub struct WaylandRunOptions {
     pub island_size_dip: (u32, u32),
@@ -62,6 +64,60 @@ pub fn make_waker() -> Result<(WakeCallback, ping::PingSource), String> {
         pinger.ping();
     });
     Ok((wake, source))
+}
+
+fn create_dock_slot(
+    compositor: &CompositorState,
+    layer_shell: &LayerShell,
+    shm: &Shm,
+    qh: &QueueHandle<WaylandState>,
+    spec: &DockSurfaceSpec,
+) -> SurfaceSlot {
+    let surf = compositor.create_surface(qh);
+    let layer =
+        layer_shell.create_layer_surface(qh, surf, Layer::Top, Some("linux-perch-dock"), None);
+    configure_dock_layer(&layer, spec);
+    layer.commit();
+    SurfaceSlot {
+        layer,
+        pool: SlotPool::new(1024 * 512 * 4, shm).expect("dock shm pool"),
+        width_dip: (spec.width_dip.ceil() as u32).max(120),
+        height_dip: (spec.height_dip.ceil() as u32).max(40),
+        scale: 1,
+        configured: false,
+        last_input_rect: None,
+    }
+}
+
+fn configure_dock_layer(layer: &LayerSurface, spec: &DockSurfaceSpec) {
+    let anchor = match spec.edge {
+        DockEdge::Bottom => Anchor::BOTTOM,
+        DockEdge::Top => Anchor::TOP,
+        DockEdge::Left => Anchor::LEFT,
+        DockEdge::Right => Anchor::RIGHT,
+    };
+    layer.set_anchor(anchor);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.set_size(
+        (spec.width_dip.ceil() as u32).max(120),
+        (spec.height_dip.ceil() as u32).max(40),
+    );
+    if spec.floating && spec.edge == DockEdge::Bottom {
+        layer.set_margin(0, 0, 10, 0);
+    } else if spec.floating && spec.edge == DockEdge::Top {
+        layer.set_margin(10, 0, 0, 0);
+    } else {
+        layer.set_margin(0, 0, 0, 0);
+    }
+    if spec.reserve_space {
+        let zone = match spec.edge {
+            DockEdge::Bottom | DockEdge::Top => spec.height_dip.ceil() as i32,
+            DockEdge::Left | DockEdge::Right => spec.width_dip.ceil() as i32,
+        };
+        layer.set_exclusive_zone(zone);
+    } else {
+        layer.set_exclusive_zone(0);
+    }
 }
 
 pub fn run(
@@ -142,42 +198,10 @@ pub fn run(
     island_layer.set_exclusive_zone(opts.island_reserve_dip);
     island_layer.commit();
 
-    let dock_layer = opts.dock.as_ref().map(|spec| {
-        let surf = compositor.create_surface(&qh);
-        let layer =
-            layer_shell.create_layer_surface(&qh, surf, Layer::Top, Some("linux-perch-dock"), None);
-        let anchor = match spec.edge {
-            DockEdge::Bottom => Anchor::BOTTOM,
-            DockEdge::Top => Anchor::TOP,
-            DockEdge::Left => Anchor::LEFT,
-            DockEdge::Right => Anchor::RIGHT,
-        };
-        layer.set_anchor(anchor);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_size(
-            (spec.width_dip.ceil() as u32).max(120),
-            (spec.height_dip.ceil() as u32).max(40),
-        );
-        if spec.reserve_space {
-            let zone = match spec.edge {
-                DockEdge::Bottom | DockEdge::Top => spec.height_dip.ceil() as i32,
-                DockEdge::Left | DockEdge::Right => spec.width_dip.ceil() as i32,
-            };
-            layer.set_exclusive_zone(zone);
-        } else {
-            layer.set_exclusive_zone(0);
-        }
-        layer.commit();
-        SurfaceSlot {
-            layer,
-            pool: SlotPool::new(1024 * 512 * 4, &shm).expect("dock shm pool"),
-            width_dip: spec.width_dip.ceil() as u32,
-            height_dip: spec.height_dip.ceil() as u32,
-            scale: 1,
-            configured: false,
-            last_input_rect: None,
-        }
-    });
+    let init_dock_spec = opts.dock.clone().or_else(|| host.dock_spec());
+    let dock_layer = init_dock_spec
+        .as_ref()
+        .map(|spec| create_dock_slot(&compositor, &layer_shell, &shm, &qh, spec));
 
     let island_slot = SurfaceSlot {
         layer: island_layer,
@@ -194,29 +218,35 @@ pub fn run(
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
         compositor,
+        layer_shell,
         shm,
+        qh,
         data_device_manager,
         loop_handle,
         island: island_slot,
         dock: dock_layer,
+        last_dock_spec: init_dock_spec,
         seats: Vec::new(),
         dnd_offers: Vec::new(),
         host,
         last_tick: Instant::now(),
         last_kb_focus: false,
+        ctrl_held: false,
         exit: false,
     };
 
     loop {
-        if state.exit || state.host.should_quit() {
+        if state.exit || shutdown_requested() || state.host.should_quit() {
             break;
         }
         if let Err(e) = event_loop.dispatch(Some(Duration::from_millis(32)), &mut state) {
+            state.host.on_shutdown();
             return Err((format!("wayland dispatch: {e}"), state.host));
         }
         let _ = conn.flush();
     }
 
+    state.host.on_shutdown();
     Ok(())
 }
 
@@ -242,32 +272,69 @@ struct WaylandState {
     seat_state: SeatState,
     output_state: OutputState,
     compositor: CompositorState,
+    layer_shell: LayerShell,
     shm: Shm,
+    qh: QueueHandle<WaylandState>,
     data_device_manager: Option<DataDeviceManagerState>,
     loop_handle: LoopHandle<'static, WaylandState>,
     island: SurfaceSlot,
     dock: Option<SurfaceSlot>,
+    last_dock_spec: Option<DockSurfaceSpec>,
     seats: Vec<SeatBundle>,
     dnd_offers: Vec<(DragOffer, Vec<u8>)>,
     host: Box<dyn PlatformHost>,
     last_tick: Instant,
     last_kb_focus: bool,
+    ctrl_held: bool,
     exit: bool,
 }
 
 impl WaylandState {
     fn on_tick(&mut self) {
+        if shutdown_requested() || self.host.should_quit() {
+            self.exit = true;
+            return;
+        }
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.1);
         self.last_tick = now;
 
-        let changed = self.host.tick(dt);
-        if self.island.configured && (changed || self.host.island_needs_redraw()) {
+        let _ = self.host.tick(dt);
+
+        // Sync dynamic dock creation / removal / resize from Settings
+        let cur_spec = self.host.dock_spec();
+        if cur_spec != self.last_dock_spec {
+            self.last_dock_spec = cur_spec.clone();
+            match &cur_spec {
+                None => {
+                    self.dock = None;
+                }
+                Some(spec) => {
+                    if let Some(dock) = &mut self.dock {
+                        configure_dock_layer(&dock.layer, spec);
+                        dock.width_dip = (spec.width_dip.ceil() as u32).max(120);
+                        dock.height_dip = (spec.height_dip.ceil() as u32).max(40);
+                        dock.last_input_rect = None;
+                        dock.layer.commit();
+                    } else {
+                        self.dock = Some(create_dock_slot(
+                            &self.compositor,
+                            &self.layer_shell,
+                            &self.shm,
+                            &self.qh,
+                            spec,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if self.island.configured && self.host.island_needs_redraw() {
             self.draw_island();
         }
         if let Some(dock) = &self.dock
             && dock.configured
-            && (changed || self.host.dock_needs_redraw())
+            && self.host.dock_needs_redraw()
         {
             self.draw_dock();
         }
@@ -418,9 +485,12 @@ impl CompositorHandler for WaylandState {
         _time: u32,
     ) {
         if self.island.layer.wl_surface() == surface {
-            self.draw_island();
+            if self.host.island_needs_redraw() {
+                self.draw_island();
+            }
         } else if let Some(dock) = &self.dock
             && dock.layer.wl_surface() == surface
+            && self.host.dock_needs_redraw()
         {
             self.draw_dock();
         }
@@ -586,6 +656,23 @@ impl KeyboardHandler for WaylandState {
         _: u32,
         event: KeyEvent,
     ) {
+        if self.ctrl_held {
+            match event.keysym {
+                Keysym::v | Keysym::V => {
+                    self.host.handle_input(PlatformInput::Key(Key::Paste));
+                    return;
+                }
+                Keysym::c | Keysym::C => {
+                    self.host.handle_input(PlatformInput::Key(Key::Copy));
+                    return;
+                }
+                Keysym::a | Keysym::A => {
+                    self.host.handle_input(PlatformInput::Key(Key::SelectAll));
+                    return;
+                }
+                _ => {}
+            }
+        }
         let mapped = match event.keysym {
             Keysym::BackSpace => Some(Key::Backspace),
             Keysym::Delete => Some(Key::Delete),
@@ -625,9 +712,10 @@ impl KeyboardHandler for WaylandState {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: Modifiers,
+        modifiers: Modifiers,
         _: u32,
     ) {
+        self.ctrl_held = modifiers.ctrl;
     }
 }
 

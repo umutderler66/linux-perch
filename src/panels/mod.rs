@@ -195,6 +195,9 @@ pub enum Key {
     Home,
     End,
     Tab,
+    Paste,
+    Copy,
+    SelectAll,
 }
 
 pub struct PanelCtx<'a> {
@@ -231,6 +234,9 @@ pub trait Panel {
     }
     fn tick_ms(&self) -> Option<u32> {
         None
+    }
+    fn wants_keyboard(&self) -> bool {
+        false
     }
     fn holds_open(&self) -> bool {
         false

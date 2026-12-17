@@ -158,16 +158,24 @@ impl Panel for CalendarPanel {
         self.input.focused = true;
         if !self.feed_sync_started && !ctx.cfg.calendar.ics_feeds.is_empty() {
             self.feed_sync_started = true;
-            // Sync feeds in background
             let feeds = ctx.cfg.calendar.ics_feeds.clone();
             let tx = ctx.tx.clone();
             std::thread::Builder::new()
                 .name("ics-sync".into())
                 .spawn(move || {
-                    for url in feeds {
-                        let _ = ureq::get(&url).call();
+                    let agent: ureq::Agent = ureq::Agent::config_builder()
+                        .timeout_global(Some(std::time::Duration::from_secs(6)))
+                        .build()
+                        .into();
+                    let mut all_events = Vec::new();
+                    for (idx, url) in feeds.into_iter().enumerate() {
+                        if let Ok(mut resp) = agent.get(&url).call()
+                            && let Ok(body) = resp.body_mut().read_to_string()
+                        {
+                            all_events.extend(parse_ics_events(&body, idx));
+                        }
                     }
-                    tx.send(AppEvent::CalendarSynced);
+                    tx.send(AppEvent::CalendarEventsLoaded(all_events));
                 })
                 .ok();
         }
@@ -487,6 +495,14 @@ impl Panel for CalendarPanel {
         }
     }
 
+    fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
+        if let AppEvent::CalendarEventsLoaded(evs) = event {
+            self.feed_events = evs.clone();
+            return true;
+        }
+        false
+    }
+
     fn on_char(&mut self, ch: char, _ctx: &mut PanelCtx) -> bool {
         self.input.insert_char(ch);
         true
@@ -498,13 +514,44 @@ impl Panel for CalendarPanel {
                 self.input.backspace();
                 true
             }
-            Key::Enter => self.add_reminder_from_input(),
-            Key::Escape => {
+            Key::Delete => {
+                self.input.delete();
+                true
+            }
+            Key::Left => {
+                self.input.move_left();
+                true
+            }
+            Key::Right => {
+                self.input.move_right();
+                true
+            }
+            Key::Home => {
+                self.input.home();
+                true
+            }
+            Key::End => {
+                self.input.end();
+                true
+            }
+            Key::Paste => {
+                if let Some(clip) = crate::panels::clipboard::read_system_clipboard() {
+                    self.input.insert_str(&clip);
+                    return true;
+                }
+                false
+            }
+            Key::SelectAll | Key::Escape => {
                 self.input.clear();
                 true
             }
+            Key::Enter => self.add_reminder_from_input(),
             _ => false,
         }
+    }
+
+    fn wants_keyboard(&self) -> bool {
+        self.input.focused
     }
 
     fn holds_open(&self) -> bool {

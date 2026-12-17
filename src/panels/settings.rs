@@ -1,6 +1,9 @@
-//! Settings tab: interactive in-island preferences saved directly to `config.toml`.
+//! Settings tab: interactive in-island preferences with active state indicators saved directly to `config.toml`.
 
-use crate::config::{self, DockEdge, IdleMode, Rgba, Shape, THEME_PRESETS, ThemeColors};
+use crate::config::{
+    self, Config, DockEdge, DockHide, IdleMode, Rgba, Shape, THEME_PRESETS, ThemeColors,
+};
+use crate::events::AppEvent;
 use crate::geometry::RectF;
 use crate::i18n::{self, Lang};
 use crate::panels::{Panel, PanelCtx, PanelId};
@@ -8,14 +11,68 @@ use crate::platform::desktop;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
 
+#[derive(Clone, Debug)]
+pub struct SettingsSnapshot {
+    pub language: String,
+    pub autostart: bool,
+    pub synced_lyrics: bool,
+    pub shape: Shape,
+    pub theme_preset: String,
+    pub opacity: Option<f32>,
+    pub idle: IdleMode,
+    pub enabled_panels: Vec<String>,
+    pub dock_enabled: bool,
+    pub dock_floating: bool,
+    pub dock_edge: DockEdge,
+    pub dock_hide: DockHide,
+    pub hide_system_bar: bool,
+}
+
+impl Default for SettingsSnapshot {
+    fn default() -> Self {
+        Self::from_cfg(&Config::default())
+    }
+}
+
+impl SettingsSnapshot {
+    pub fn from_cfg(cfg: &Config) -> Self {
+        Self {
+            language: cfg.general.language.clone(),
+            autostart: cfg.general.autostart,
+            synced_lyrics: cfg.music.synced_lyrics,
+            shape: cfg.island.shape,
+            theme_preset: cfg.theme.preset.clone(),
+            opacity: cfg.island.opacity,
+            idle: cfg.island.idle,
+            enabled_panels: cfg.panels.clone(),
+            dock_enabled: cfg.dock.enabled,
+            dock_floating: cfg.dock.floating,
+            dock_edge: cfg.dock.edge,
+            dock_hide: cfg.dock.hide,
+            hide_system_bar: cfg.dock.hide_system_bar,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SettingsPanel {
     pub section: usize, // 0: General, 1: Appearance, 2: Tabs, 3: Dock, 4: About
+    pub snap: SettingsSnapshot,
+}
+
+impl SettingsPanel {
+    pub fn sync_from_config(&mut self, cfg: &Config) {
+        self.snap = SettingsSnapshot::from_cfg(cfg);
+    }
 }
 
 impl Panel for SettingsPanel {
     fn id(&self) -> PanelId {
         PanelId::Settings
+    }
+
+    fn on_open(&mut self, ctx: &mut PanelCtx) {
+        self.sync_from_config(ctx.cfg);
     }
 
     fn draw(
@@ -60,10 +117,10 @@ impl Panel for SettingsPanel {
         let inner = body.inset(12.0);
 
         match self.section {
-            0 => draw_general(p, inner, theme, lang, hits),
-            1 => draw_appearance(p, inner, theme, lang, hits),
-            2 => draw_tabs_note(p, inner, theme, hits),
-            3 => draw_dock(p, inner, theme, lang, hits),
+            0 => draw_general(p, inner, theme, lang, &self.snap, hits),
+            1 => draw_appearance(p, inner, theme, lang, &self.snap, hits),
+            2 => draw_tabs_note(p, inner, theme, &self.snap, hits),
+            3 => draw_dock(p, inner, theme, lang, &self.snap, hits),
             _ => draw_about(p, inner, theme, lang),
         }
     }
@@ -72,45 +129,53 @@ impl Panel for SettingsPanel {
         match action {
             Action::SettingsSection(s) => {
                 self.section = *s;
+                self.sync_from_config(ctx.cfg);
                 true
             }
             Action::SettingsSetLang(l) => {
                 ctx.cfg.general.language = l.clone();
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
             Action::SettingsToggleAutostart => {
                 ctx.cfg.general.autostart = !ctx.cfg.general.autostart;
                 if ctx.cfg.general.autostart {
-                    let _ = desktop::install_autostart();
+                    let _ = desktop::install_autostart_with_dock(ctx.cfg.dock.enabled);
                 } else {
                     let _ = desktop::uninstall_autostart();
                 }
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
             Action::SettingsToggleSyncedLyrics => {
                 ctx.cfg.music.synced_lyrics = !ctx.cfg.music.synced_lyrics;
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
             Action::SettingsSetShape(s) => {
                 ctx.cfg.island.shape = *s;
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
             Action::SettingsSetTheme(t) => {
                 ctx.cfg.theme.preset = t.clone();
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
             Action::SettingsSetOpacity(pct) => {
                 ctx.cfg.island.opacity = Some(pct.clamp(20.0, 100.0));
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
             Action::SettingsSetIdle(mode) => {
                 ctx.cfg.island.idle = *mode;
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
@@ -123,21 +188,43 @@ impl Panel for SettingsPanel {
                 } else {
                     ctx.cfg.panels.push(name);
                 }
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
             Action::SettingsToggleDock => {
                 ctx.cfg.dock.enabled = !ctx.cfg.dock.enabled;
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
+                ctx.tx.send(AppEvent::SyncSystemBar(
+                    ctx.cfg.dock.enabled && ctx.cfg.dock.hide_system_bar,
+                ));
                 true
             }
             Action::SettingsSetDockEdge(edge) => {
                 ctx.cfg.dock.edge = *edge;
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
             Action::SettingsToggleDockFloating => {
                 ctx.cfg.dock.floating = !ctx.cfg.dock.floating;
+                self.sync_from_config(ctx.cfg);
+                let _ = config::save_config(ctx.cfg);
+                true
+            }
+            Action::SettingsToggleHideSystemBar => {
+                ctx.cfg.dock.hide_system_bar = !ctx.cfg.dock.hide_system_bar;
+                self.sync_from_config(ctx.cfg);
+                let _ = config::save_config(ctx.cfg);
+                ctx.tx.send(AppEvent::SyncSystemBar(
+                    ctx.cfg.dock.enabled && ctx.cfg.dock.hide_system_bar,
+                ));
+                true
+            }
+            Action::SettingsSetDockHide(hide) => {
+                ctx.cfg.dock.hide = *hide;
+                self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
                 true
             }
@@ -146,11 +233,80 @@ impl Panel for SettingsPanel {
     }
 }
 
+fn draw_pill_btn(
+    p: &mut Painter,
+    rect: RectF,
+    label: &str,
+    active: bool,
+    size: f32,
+    theme: &ThemeColors,
+) {
+    p.fill_rounded_rect(
+        rect,
+        7.0,
+        if active {
+            theme.accent
+        } else {
+            theme.card_hover
+        },
+    );
+    p.draw_text(
+        rect,
+        label,
+        size,
+        FontWeight::SemiBold,
+        if active {
+            Rgba(16, 18, 24, 255)
+        } else {
+            theme.text
+        },
+        TextAlign::Center,
+    );
+}
+
+fn draw_toggle_row(
+    p: &mut Painter,
+    rect: RectF,
+    label: &str,
+    on: bool,
+    theme: &ThemeColors,
+    lang: Lang,
+) {
+    p.fill_rounded_rect(rect, 8.0, theme.card_hover.scale_alpha(0.65));
+    p.draw_text(
+        RectF::new(rect.x + 10.0, rect.y + 5.0, rect.w - 72.0, 20.0),
+        label,
+        11.5,
+        FontWeight::Medium,
+        theme.text,
+        TextAlign::Left,
+    );
+    let badge = RectF::new(rect.right() - 56.0, rect.y + 5.0, 48.0, 20.0);
+    p.fill_rounded_rect(badge, 6.0, if on { theme.accent } else { theme.card_bg });
+    p.draw_text(
+        badge,
+        if on {
+            i18n::t(lang, "ctrl.on")
+        } else {
+            i18n::t(lang, "ctrl.off")
+        },
+        10.0,
+        FontWeight::Bold,
+        if on {
+            Rgba(16, 18, 24, 255)
+        } else {
+            theme.subtext
+        },
+        TextAlign::Center,
+    );
+}
+
 fn draw_general(
     p: &mut Painter,
     inner: RectF,
     theme: &ThemeColors,
     lang: Lang,
+    snap: &SettingsSnapshot,
     hits: &mut Vec<HitRegion>,
 ) {
     p.draw_text(
@@ -166,39 +322,30 @@ fn draw_general(
         .enumerate()
     {
         let r = RectF::new(inner.x + i as f32 * 88.0, inner.y + 26.0, 80.0, 26.0);
-        p.fill_rounded_rect(r, 8.0, theme.card_hover);
-        p.draw_text(
-            r,
-            label,
-            11.0,
-            FontWeight::SemiBold,
-            theme.text,
-            TextAlign::Center,
-        );
+        let active = snap.language.eq_ignore_ascii_case(code);
+        draw_pill_btn(p, r, label, active, 11.0, theme);
         hits.push(HitRegion::new(r, Action::SettingsSetLang(code.to_string())));
     }
 
     let auto_r = RectF::new(inner.x, inner.y + 68.0, inner.w, 30.0);
-    p.fill_rounded_rect(auto_r, 8.0, theme.card_hover.scale_alpha(0.65));
-    p.draw_text(
-        RectF::new(auto_r.x + 10.0, auto_r.y + 5.0, auto_r.w - 20.0, 20.0),
+    draw_toggle_row(
+        p,
+        auto_r,
         i18n::t(lang, "set.autostart"),
-        11.5,
-        FontWeight::Medium,
-        theme.text,
-        TextAlign::Left,
+        snap.autostart,
+        theme,
+        lang,
     );
     hits.push(HitRegion::new(auto_r, Action::SettingsToggleAutostart));
 
     let lyr_r = RectF::new(inner.x, inner.y + 108.0, inner.w, 30.0);
-    p.fill_rounded_rect(lyr_r, 8.0, theme.card_hover.scale_alpha(0.65));
-    p.draw_text(
-        RectF::new(lyr_r.x + 10.0, lyr_r.y + 5.0, lyr_r.w - 20.0, 20.0),
+    draw_toggle_row(
+        p,
+        lyr_r,
         "LRCLIB Synced Lyrics",
-        11.5,
-        FontWeight::Medium,
-        theme.text,
-        TextAlign::Left,
+        snap.synced_lyrics,
+        theme,
+        lang,
     );
     hits.push(HitRegion::new(lyr_r, Action::SettingsToggleSyncedLyrics));
 }
@@ -208,35 +355,34 @@ fn draw_appearance(
     inner: RectF,
     theme: &ThemeColors,
     lang: Lang,
+    snap: &SettingsSnapshot,
     hits: &mut Vec<HitRegion>,
 ) {
     p.draw_text(
-        RectF::new(inner.x, inner.y, inner.w, 20.0),
+        RectF::new(inner.x, inner.y, inner.w, 18.0),
         i18n::t(lang, "set.shape"),
-        11.5,
+        11.0,
         FontWeight::SemiBold,
         theme.subtext,
         TextAlign::Left,
     );
-    let hang_r = RectF::new(inner.x, inner.y + 22.0, 140.0, 26.0);
-    let float_r = RectF::new(hang_r.right() + 8.0, inner.y + 22.0, 140.0, 26.0);
-    p.fill_rounded_rect(hang_r, 8.0, theme.card_hover);
-    p.fill_rounded_rect(float_r, 8.0, theme.card_hover);
-    p.draw_text(
+    let hang_r = RectF::new(inner.x, inner.y + 20.0, 140.0, 24.0);
+    let float_r = RectF::new(hang_r.right() + 8.0, inner.y + 20.0, 140.0, 24.0);
+    draw_pill_btn(
+        p,
         hang_r,
         i18n::t(lang, "set.shape_hanging"),
-        11.0,
-        FontWeight::SemiBold,
-        theme.text,
-        TextAlign::Center,
+        snap.shape == Shape::Hanging,
+        10.5,
+        theme,
     );
-    p.draw_text(
+    draw_pill_btn(
+        p,
         float_r,
         i18n::t(lang, "set.shape_floating"),
-        11.0,
-        FontWeight::SemiBold,
-        theme.text,
-        TextAlign::Center,
+        snap.shape == Shape::Floating,
+        10.5,
+        theme,
     );
     hits.push(HitRegion::new(
         hang_r,
@@ -248,9 +394,9 @@ fn draw_appearance(
     ));
 
     p.draw_text(
-        RectF::new(inner.x, inner.y + 58.0, inner.w, 18.0),
+        RectF::new(inner.x, inner.y + 50.0, inner.w, 16.0),
         i18n::t(lang, "set.theme"),
-        11.5,
+        11.0,
         FontWeight::SemiBold,
         theme.subtext,
         TextAlign::Left,
@@ -260,19 +406,12 @@ fn draw_appearance(
         let row = i / 4;
         let r = RectF::new(
             inner.x + col as f32 * 92.0,
-            inner.y + 80.0 + row as f32 * 28.0,
+            inner.y + 68.0 + row as f32 * 25.0,
             84.0,
-            23.0,
+            21.0,
         );
-        p.fill_rounded_rect(r, 7.0, theme.card_hover);
-        p.draw_text(
-            r,
-            preset,
-            10.5,
-            FontWeight::Medium,
-            theme.text,
-            TextAlign::Center,
-        );
+        let active = snap.theme_preset.eq_ignore_ascii_case(preset);
+        draw_pill_btn(p, r, preset, active, 10.0, theme);
         hits.push(HitRegion::new(
             r,
             Action::SettingsSetTheme((*preset).to_string()),
@@ -280,9 +419,9 @@ fn draw_appearance(
     }
 
     p.draw_text(
-        RectF::new(inner.x, inner.y + 142.0, inner.w, 18.0),
+        RectF::new(inner.x, inner.y + 122.0, 180.0, 16.0),
         i18n::t(lang, "set.idle"),
-        11.0,
+        10.5,
         FontWeight::SemiBold,
         theme.subtext,
         TextAlign::Left,
@@ -296,21 +435,39 @@ fn draw_appearance(
     .into_iter()
     .enumerate()
     {
-        let r = RectF::new(inner.x + i as f32 * 82.0, inner.y + 162.0, 76.0, 22.0);
-        p.fill_rounded_rect(r, 6.0, theme.card_hover);
-        p.draw_text(
-            r,
-            lbl,
-            10.5,
-            FontWeight::Medium,
-            theme.text,
-            TextAlign::Center,
-        );
+        let r = RectF::new(inner.x + i as f32 * 82.0, inner.y + 140.0, 76.0, 20.0);
+        draw_pill_btn(p, r, lbl, snap.idle == m, 10.0, theme);
         hits.push(HitRegion::new(r, Action::SettingsSetIdle(m)));
+    }
+
+    p.draw_text(
+        RectF::new(inner.x, inner.y + 166.0, 90.0, 20.0),
+        i18n::t(lang, "set.opacity"),
+        10.5,
+        FontWeight::SemiBold,
+        theme.subtext,
+        TextAlign::Left,
+    );
+    for (i, pct) in [60.0f32, 80.0, 90.0, 100.0].into_iter().enumerate() {
+        let r = RectF::new(
+            inner.x + 92.0 + i as f32 * 56.0,
+            inner.y + 166.0,
+            50.0,
+            20.0,
+        );
+        let active = snap.opacity.is_some_and(|o| (o - pct).abs() < 2.0);
+        draw_pill_btn(p, r, &format!("{pct:.0}%"), active, 10.0, theme);
+        hits.push(HitRegion::new(r, Action::SettingsSetOpacity(pct)));
     }
 }
 
-fn draw_tabs_note(p: &mut Painter, inner: RectF, theme: &ThemeColors, hits: &mut Vec<HitRegion>) {
+fn draw_tabs_note(
+    p: &mut Painter,
+    inner: RectF,
+    theme: &ThemeColors,
+    snap: &SettingsSnapshot,
+    hits: &mut Vec<HitRegion>,
+) {
     for (i, id) in PanelId::TABS.iter().enumerate() {
         let col = i % 3;
         let row = i / 3;
@@ -320,13 +477,25 @@ fn draw_tabs_note(p: &mut Painter, inner: RectF, theme: &ThemeColors, hits: &mut
             116.0,
             28.0,
         );
-        p.fill_rounded_rect(r, 7.0, theme.card_hover);
+        let enabled = snap.enabled_panels.iter().any(|n| n == id.config_name());
+        p.fill_rounded_rect(
+            r,
+            7.0,
+            if enabled {
+                theme.accent.scale_alpha(0.30)
+            } else {
+                theme.card_bg
+            },
+        );
+        if enabled {
+            p.stroke_rounded_rect(r, 7.0, 1.0, theme.accent.scale_alpha(0.65));
+        }
         p.draw_text(
             r,
             id.config_name(),
             11.0,
             FontWeight::Medium,
-            theme.text,
+            if enabled { theme.text } else { theme.subtext },
             TextAlign::Center,
         );
         hits.push(HitRegion::new(r, Action::SettingsTogglePanel(*id)));
@@ -338,36 +507,49 @@ fn draw_dock(
     inner: RectF,
     theme: &ThemeColors,
     lang: Lang,
+    snap: &SettingsSnapshot,
     hits: &mut Vec<HitRegion>,
 ) {
-    let toggle_r = RectF::new(inner.x, inner.y, 170.0, 30.0);
-    p.fill_rounded_rect(toggle_r, 8.0, theme.accent);
-    p.draw_text(
+    let toggle_r = RectF::new(inner.x, inner.y, 174.0, 28.0);
+    draw_toggle_row(
+        p,
         toggle_r,
         i18n::t(lang, "set.dock_enable"),
-        11.5,
-        FontWeight::Bold,
-        Rgba(16, 18, 24, 255),
-        TextAlign::Center,
+        snap.dock_enabled,
+        theme,
+        lang,
     );
     hits.push(HitRegion::new(toggle_r, Action::SettingsToggleDock));
 
-    let float_r = RectF::new(toggle_r.right() + 10.0, inner.y, 140.0, 30.0);
-    p.fill_rounded_rect(float_r, 8.0, theme.card_hover);
-    p.draw_text(
+    let float_r = RectF::new(toggle_r.right() + 8.0, inner.y, 192.0, 28.0);
+    draw_toggle_row(
+        p,
         float_r,
         i18n::t(lang, "set.dock_floating"),
-        11.0,
-        FontWeight::SemiBold,
-        theme.text,
-        TextAlign::Center,
+        snap.dock_floating,
+        theme,
+        lang,
     );
     hits.push(HitRegion::new(float_r, Action::SettingsToggleDockFloating));
 
+    let sysbar_r = RectF::new(inner.x, inner.y + 36.0, inner.w, 28.0);
+    draw_toggle_row(
+        p,
+        sysbar_r,
+        i18n::t(lang, "set.hide_sysbar"),
+        snap.hide_system_bar,
+        theme,
+        lang,
+    );
+    hits.push(HitRegion::new(
+        sysbar_r,
+        Action::SettingsToggleHideSystemBar,
+    ));
+
     p.draw_text(
-        RectF::new(inner.x, inner.y + 46.0, inner.w, 18.0),
+        RectF::new(inner.x, inner.y + 72.0, inner.w, 16.0),
         i18n::t(lang, "set.dock_edge"),
-        11.5,
+        11.0,
         FontWeight::SemiBold,
         theme.subtext,
         TextAlign::Left,
@@ -381,17 +563,30 @@ fn draw_dock(
     .into_iter()
     .enumerate()
     {
-        let r = RectF::new(inner.x + i as f32 * 86.0, inner.y + 70.0, 78.0, 26.0);
-        p.fill_rounded_rect(r, 7.0, theme.card_hover);
-        p.draw_text(
-            r,
-            lbl,
-            11.0,
-            FontWeight::Medium,
-            theme.text,
-            TextAlign::Center,
-        );
+        let r = RectF::new(inner.x + i as f32 * 86.0, inner.y + 92.0, 78.0, 24.0);
+        draw_pill_btn(p, r, lbl, snap.dock_edge == edge, 10.5, theme);
         hits.push(HitRegion::new(r, Action::SettingsSetDockEdge(edge)));
+    }
+
+    p.draw_text(
+        RectF::new(inner.x, inner.y + 126.0, inner.w, 16.0),
+        i18n::t(lang, "set.dock_hide"),
+        11.0,
+        FontWeight::SemiBold,
+        theme.subtext,
+        TextAlign::Left,
+    );
+    for (i, (hide_m, lbl)) in [
+        (DockHide::Never, "Never"),
+        (DockHide::OnMaximize, "On Max"),
+        (DockHide::Auto, "Auto"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = RectF::new(inner.x + i as f32 * 102.0, inner.y + 146.0, 94.0, 24.0);
+        draw_pill_btn(p, r, lbl, snap.dock_hide == hide_m, 10.5, theme);
+        hits.push(HitRegion::new(r, Action::SettingsSetDockHide(hide_m)));
     }
 }
 

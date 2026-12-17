@@ -138,6 +138,16 @@ impl TextBox {
         self.insert_char('\n');
     }
 
+    pub fn insert_str(&mut self, s: &str) {
+        let filtered: String = s
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t' || *c == ' ')
+            .collect();
+        let idx = self.clamp_boundary(self.cursor);
+        self.text.insert_str(idx, &filtered);
+        self.cursor = idx + filtered.len();
+    }
+
     pub fn backspace(&mut self) {
         let idx = self.clamp_boundary(self.cursor);
         if idx == 0 {
@@ -147,6 +157,42 @@ impl TextBox {
             self.text.drain(prev..idx);
             self.cursor = prev;
         }
+    }
+
+    pub fn delete(&mut self) {
+        let idx = self.clamp_boundary(self.cursor);
+        if idx >= self.text.len() {
+            return;
+        }
+        if let Some(ch) = self.text[idx..].chars().next() {
+            self.text.drain(idx..idx + ch.len_utf8());
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        let idx = self.clamp_boundary(self.cursor);
+        if idx > 0
+            && let Some((prev, _)) = self.text[..idx].char_indices().next_back()
+        {
+            self.cursor = prev;
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let idx = self.clamp_boundary(self.cursor);
+        if idx < self.text.len()
+            && let Some(ch) = self.text[idx..].chars().next()
+        {
+            self.cursor = idx + ch.len_utf8();
+        }
+    }
+
+    pub fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn end(&mut self) {
+        self.cursor = self.text.len();
     }
 
     pub fn clear(&mut self) {

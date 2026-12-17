@@ -58,22 +58,27 @@
 
 ## Kurulum
 
-```bash
-# Ubuntu / Debian
-sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+`./install.sh` gerekli sistem paketlerini (`build-essential`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `xclip`, `scrot`), Rust (`rustup default stable`) kurulumunu ve PATH ayarlarını otomatik olarak yapar:
 
+```bash
 git clone https://github.com/umutderler66/linux-perch.git
 cd linux-perch
-./packaging/install.sh            # ~/.local/bin/linux-perch ve masaüstü kısayolu kurar
-./packaging/install.sh --systemd  # systemd --user servisini de etkinleştirir
+./install.sh --dock               # otomatik bağımlılık kurulumu, derleme ve Glass Dock kısayolu
+./install.sh --dock --autostart   # girişte otomatik başlatmayı da ekler
+./install.sh --dock --systemd     # systemd --user servisini etkinleştirir
+./install.sh --dock --run         # kurulumdan sonra arka planda başlatır
+./install.sh --uninstall          # yerel alt barı geri yükler ve kurulumu kaldırır
 ```
 
 Manuel derleme için:
 
 ```bash
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libwayland-dev curl xclip scrot
 cargo build --release
 ./target/release/linux-perch --dock
 ```
+
+Yedeklenmiş yerel alt paneli elle geri yüklemek için `--restore-system-bar`, mevcut alt barı gizlemeden çalıştırmak için `--keep-system-bar` bayraklarını kullanabilirsiniz.
 
 ---
 

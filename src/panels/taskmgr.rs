@@ -1,8 +1,8 @@
-//! Task Manager tab: native `/proc` CPU/RAM sparklines and process termination.
+//! Task Manager tab: asynchronous `/proc` CPU/RAM sparklines and process termination.
 
 use std::collections::HashMap;
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::config::{Rgba, SortBy, ThemeColors};
 use crate::events::AppEvent;
@@ -21,14 +21,72 @@ pub struct ProcEntry {
     pub mem_mb: f32,
 }
 
+/// Background `/proc` delta sampler so Task Manager never blocks the UI thread.
+pub struct ProcSampler {
+    prev_total_jiffies: u64,
+    prev_idle_jiffies: u64,
+    prev_pid_jiffies: HashMap<u32, u64>,
+}
+
+impl Default for ProcSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcSampler {
+    pub fn new() -> Self {
+        Self {
+            prev_total_jiffies: 0,
+            prev_idle_jiffies: 0,
+            prev_pid_jiffies: HashMap::new(),
+        }
+    }
+
+    pub fn sample(&mut self) -> (f32, f32, Vec<ProcEntry>) {
+        let (total, idle) = read_proc_stat_totals().unwrap_or((1, 0));
+        let d_total = total.saturating_sub(self.prev_total_jiffies).max(1);
+        let d_idle = idle.saturating_sub(self.prev_idle_jiffies);
+        let cpu_frac = if self.prev_total_jiffies > 0 {
+            (1.0 - (d_idle as f32 / d_total as f32)).clamp(0.0, 1.0)
+        } else {
+            0.12
+        };
+        self.prev_total_jiffies = total;
+        self.prev_idle_jiffies = idle;
+
+        let mem_frac = read_proc_meminfo_frac().unwrap_or(0.45);
+        let mut next_map = HashMap::new();
+        let mut list = Vec::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                if let Some((name, jiffies, rss_mb)) = read_proc_pid(pid) {
+                    let prev_j = self.prev_pid_jiffies.get(&pid).copied().unwrap_or(jiffies);
+                    let dj = jiffies.saturating_sub(prev_j);
+                    let pct = ((dj as f32 / d_total as f32) * 100.0).clamp(0.0, 100.0);
+                    next_map.insert(pid, jiffies);
+                    list.push(ProcEntry {
+                        pid,
+                        name,
+                        cpu_pct: pct,
+                        mem_mb: rss_mb,
+                    });
+                }
+            }
+        }
+        self.prev_pid_jiffies = next_map;
+        (cpu_frac, mem_frac, list)
+    }
+}
+
 pub struct TaskMgrPanel {
     pub cpu_history: Vec<f32>,
     pub mem_history: Vec<f32>,
     pub procs: Vec<ProcEntry>,
     pub sort_by: SortBy,
-    prev_total_jiffies: u64,
-    prev_idle_jiffies: u64,
-    prev_pid_jiffies: HashMap<u32, u64>,
 }
 
 impl Default for TaskMgrPanel {
@@ -39,17 +97,12 @@ impl Default for TaskMgrPanel {
 
 impl TaskMgrPanel {
     pub fn new() -> Self {
-        let mut s = Self {
-            cpu_history: vec![0.18, 0.22, 0.19, 0.25, 0.28, 0.24, 0.21, 0.23],
-            mem_history: vec![0.42; 8],
+        Self {
+            cpu_history: vec![0.12; 8],
+            mem_history: vec![read_proc_meminfo_frac().unwrap_or(0.42); 8],
             procs: Vec::new(),
             sort_by: SortBy::Cpu,
-            prev_total_jiffies: 0,
-            prev_idle_jiffies: 0,
-            prev_pid_jiffies: HashMap::new(),
-        };
-        s.sample_now();
-        s
+        }
     }
 
     pub fn set_demo_data(&mut self) {
@@ -89,51 +142,16 @@ impl TaskMgrPanel {
         ];
     }
 
-    pub fn sample_now(&mut self) {
-        let (total, idle) = read_proc_stat_totals().unwrap_or((1, 0));
-        let d_total = total.saturating_sub(self.prev_total_jiffies).max(1);
-        let d_idle = idle.saturating_sub(self.prev_idle_jiffies);
-        let cpu_frac = if self.prev_total_jiffies > 0 {
-            (1.0 - (d_idle as f32 / d_total as f32)).clamp(0.0, 1.0)
-        } else {
-            0.12
-        };
-        self.prev_total_jiffies = total;
-        self.prev_idle_jiffies = idle;
+    fn apply_sample(&mut self, cpu_frac: f32, mem_frac: f32, procs: Vec<ProcEntry>) {
         self.cpu_history.push(cpu_frac);
         if self.cpu_history.len() > 28 {
             self.cpu_history.remove(0);
         }
-
-        let mem_frac = read_proc_meminfo_frac().unwrap_or(0.45);
         self.mem_history.push(mem_frac);
         if self.mem_history.len() > 28 {
             self.mem_history.remove(0);
         }
-
-        let mut next_map = HashMap::new();
-        let mut list = Vec::new();
-        if let Ok(entries) = fs::read_dir("/proc") {
-            for e in entries.flatten() {
-                let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-                    continue;
-                };
-                if let Some((name, jiffies, rss_mb)) = read_proc_pid(pid) {
-                    let prev_j = self.prev_pid_jiffies.get(&pid).copied().unwrap_or(jiffies);
-                    let dj = jiffies.saturating_sub(prev_j);
-                    let pct = ((dj as f32 / d_total as f32) * 100.0).clamp(0.0, 100.0);
-                    next_map.insert(pid, jiffies);
-                    list.push(ProcEntry {
-                        pid,
-                        name,
-                        cpu_pct: pct,
-                        mem_mb: rss_mb,
-                    });
-                }
-            }
-        }
-        self.prev_pid_jiffies = next_map;
-        self.procs = list;
+        self.procs = procs;
         self.sort_procs();
     }
 
@@ -163,8 +181,22 @@ impl Panel for TaskMgrPanel {
         PanelId::TaskMgr
     }
 
-    fn on_open(&mut self, _ctx: &mut PanelCtx) {
-        self.sample_now();
+    fn on_open(&mut self, ctx: &mut PanelCtx) {
+        if self.procs.is_empty() {
+            let tx = ctx.tx.clone();
+            std::thread::Builder::new()
+                .name("taskmgr-open".into())
+                .spawn(move || {
+                    let mut s = ProcSampler::new();
+                    let (cpu_frac, mem_frac, procs) = s.sample();
+                    tx.send(AppEvent::TaskMgrSampled {
+                        cpu_frac,
+                        mem_frac,
+                        procs,
+                    });
+                })
+                .ok();
+        }
     }
 
     fn draw(
@@ -317,11 +349,20 @@ impl Panel for TaskMgrPanel {
                 true
             }
             Action::TaskMgrEndPid(pid) => {
-                if *pid > 1 {
-                    let _ = Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status();
-                    self.procs.retain(|p| p.pid != *pid);
+                let target = *pid;
+                if target > 1 {
+                    std::thread::Builder::new()
+                        .name("taskmgr-kill".into())
+                        .spawn(move || {
+                            let _ = Command::new("kill")
+                                .args(["-TERM", &target.to_string()])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        })
+                        .ok();
+                    self.procs.retain(|p| p.pid != target);
                 }
                 true
             }
@@ -330,15 +371,17 @@ impl Panel for TaskMgrPanel {
     }
 
     fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
-        if matches!(event, AppEvent::TaskMgrTick) {
-            self.sample_now();
-            return true;
+        match event {
+            AppEvent::TaskMgrSampled {
+                cpu_frac,
+                mem_frac,
+                procs,
+            } => {
+                self.apply_sample(*cpu_frac, *mem_frac, procs.clone());
+                true
+            }
+            _ => false,
         }
-        false
-    }
-
-    fn tick_ms(&self) -> Option<u32> {
-        Some(1500)
     }
 }
 

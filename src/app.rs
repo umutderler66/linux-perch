@@ -1,12 +1,14 @@
 //! Central App state machine coordinating the Dynamic Island, panels, popups, and Glass Dock.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{Datelike, Local};
 
 use crate::animation::Spring;
-use crate::config::{self, Config, DodgeMode, IdleMode, Rgba, Shape, ThemeColors};
+use crate::config::{self, Config, DockHide, DodgeMode, IdleMode, Rgba, Shape, ThemeColors};
 use crate::dock::GlassDock;
 use crate::events::{AppEvent, EventSender};
 use crate::geometry::{RectF, SizeClass, corner_radius, island_size_dip, shoulder_dip};
@@ -14,7 +16,7 @@ use crate::i18n::{self, Lang};
 use crate::panels::ai::AiPanel;
 use crate::panels::calendar::CalendarPanel;
 use crate::panels::clipboard::ClipboardPanel;
-use crate::panels::controls::ControlsPanel;
+use crate::panels::controls::{ControlsPanel, ControlsSnapshot};
 use crate::panels::music::MusicPanel;
 use crate::panels::notes::NotesPanel;
 use crate::panels::notifications::NotificationsPanel;
@@ -22,14 +24,16 @@ use crate::panels::screentime::ScreenTimePanel;
 use crate::panels::search::SearchPanel;
 use crate::panels::settings::SettingsPanel;
 use crate::panels::shelf::ShelfPanel;
-use crate::panels::taskmgr::TaskMgrPanel;
+use crate::panels::taskmgr::{ProcSampler, TaskMgrPanel};
 use crate::panels::todo::TodoPanel;
 use crate::panels::tools::ToolsPanel;
 use crate::panels::wallpapers::WallpapersPanel;
 use crate::panels::widgets::WidgetsPanel;
 use crate::panels::{Key, Panel, PanelCtx, PanelId, panel_order};
 use crate::platform::desktop::{self, DesktopApp};
-use crate::platform::{DesktopWindowState, PlatformHost, PlatformInput, WindowRole};
+use crate::platform::{
+    DesktopWindowState, DockSurfaceSpec, PlatformHost, PlatformInput, WindowRole, dbus, sysbar,
+};
 use crate::popups::{PopupKind, PopupManager};
 use crate::ui::hit::{Action, HitRegion, find_hit};
 use crate::ui::icons::{self, Icon};
@@ -143,6 +147,12 @@ pub struct App {
     pub island_dirty: bool,
     pub quit: bool,
     last_minute_drawn: i64,
+    last_panel_tick: Instant,
+    last_screentime_tick: Instant,
+    pending_activate: Option<String>,
+    taskmgr_active: Arc<AtomicBool>,
+    controls_baseline_seen: bool,
+    prev_snap: ControlsSnapshot,
     _watcher: Option<config::watch::ConfigWatcher>,
 }
 
@@ -151,6 +161,7 @@ impl App {
         let desktop_apps = desktop::scan_desktop_apps();
         let mut panels = PanelSet::new(&cfg);
         panels.search.set_apps(desktop_apps.clone());
+        panels.settings.sync_from_config(&cfg);
 
         let mut dock = GlassDock::new();
         dock.sync_pins_and_running(&cfg.dock, &desktop_apps, &[], None);
@@ -165,6 +176,7 @@ impl App {
                 .unwrap_or(PanelId::Music)
         };
         let watcher = config::watch::ConfigWatcher::start(config::config_path(), tx.clone());
+        let now = Instant::now();
 
         let mut app = Self {
             cfg,
@@ -183,13 +195,19 @@ impl App {
             desktop_state: DesktopWindowState::default(),
             island_hits: Vec::new(),
             island_painter: Painter::new(600, 300, 1.0),
-            dock_painter: Painter::new(720, 80, 1.0),
+            dock_painter: Painter::new(720, 96, 1.0),
             width_spring: Spring::island(cw),
             height_spring: Spring::island(ch),
             tab_spring: Spring::snappy(0.0),
             island_dirty: true,
             quit: false,
             last_minute_drawn: -1,
+            last_panel_tick: now,
+            last_screentime_tick: now,
+            pending_activate: None,
+            taskmgr_active: Arc::new(AtomicBool::new(false)),
+            controls_baseline_seen: false,
+            prev_snap: ControlsSnapshot::default(),
             _watcher: watcher,
         };
         if start_settings {
@@ -201,27 +219,102 @@ impl App {
     }
 
     pub fn spawn_background_workers(&self) {
-        let tx = self.tx.clone();
+        self.panels.widgets.spawn_drives_refresh(self.tx.clone());
+        dbus::spawn_notification_monitor(self.tx.clone());
+
+        // 1. MPRIS2 background poller (reuses D-Bus connection, fetches art off UI thread)
+        let tx_mpris = self.tx.clone();
         std::thread::Builder::new()
-            .name("bg-poll".into())
+            .name("mpris-poll".into())
             .spawn(move || {
-                let mut tick_count = 0u64;
+                let mut conn = None;
+                let mut last_state = None::<dbus::MprisState>;
+                let mut last_art_url = String::new();
+                loop {
+                    let st = dbus::read_mpris_state_with_conn(&mut conn);
+                    let changed = last_state.as_ref() != Some(&st);
+                    if changed {
+                        let art = if !st.art_url.is_empty() && st.art_url != last_art_url {
+                            last_art_url = st.art_url.clone();
+                            crate::panels::music::load_art_from_url(&st.art_url).map(
+                                |(rgba, w, h, accent)| (st.art_url.clone(), rgba, w, h, accent),
+                            )
+                        } else {
+                            None
+                        };
+                        last_state = Some(st.clone());
+                        tx_mpris.send(AppEvent::MprisLoaded { state: st, art });
+                    }
+                    std::thread::sleep(Duration::from_millis(1200));
+                }
+            })
+            .ok();
+
+        // 2. System controls + battery poller (runs immediately, then every 2.5s)
+        let tx_sys = self.tx.clone();
+        std::thread::Builder::new()
+            .name("sys-poll".into())
+            .spawn(move || {
+                let mut upower_conn = None;
+                let mut check_upower = true;
+                let mut last_snap = None::<ControlsSnapshot>;
+                loop {
+                    let snap = crate::panels::controls::collect_controls_snapshot(
+                        &mut upower_conn,
+                        &mut check_upower,
+                    );
+                    if last_snap.as_ref() != Some(&snap) {
+                        last_snap = Some(snap.clone());
+                        tx_sys.send(AppEvent::ControlsLoaded(snap));
+                    }
+                    std::thread::sleep(Duration::from_millis(2500));
+                }
+            })
+            .ok();
+
+        // 3. Task Manager /proc sampler (baseline once, then only while TaskMgr panel is open)
+        let tx_tm = self.tx.clone();
+        let tm_active = Arc::clone(&self.taskmgr_active);
+        std::thread::Builder::new()
+            .name("taskmgr-poll".into())
+            .spawn(move || {
+                let mut sampler = ProcSampler::new();
+                let _ = sampler.sample(); // prime baseline
+                std::thread::sleep(Duration::from_millis(1200));
+                let (cpu_frac, mem_frac, procs) = sampler.sample();
+                tx_tm.send(AppEvent::TaskMgrSampled {
+                    cpu_frac,
+                    mem_frac,
+                    procs,
+                });
+                loop {
+                    std::thread::sleep(Duration::from_millis(2400));
+                    if tm_active.load(Ordering::Relaxed) {
+                        let (cpu_frac, mem_frac, procs) = sampler.sample();
+                        tx_tm.send(AppEvent::TaskMgrSampled {
+                            cpu_frac,
+                            mem_frac,
+                            procs,
+                        });
+                    }
+                }
+            })
+            .ok();
+
+        // 4. Clipboard poller with 500ms read timeout
+        let tx_clip = self.tx.clone();
+        std::thread::Builder::new()
+            .name("clip-poll".into())
+            .spawn(move || {
                 let mut last_clip = String::new();
                 loop {
-                    std::thread::sleep(Duration::from_millis(1200));
-                    tick_count += 1;
-                    tx.send(AppEvent::MprisUpdated);
-                    if tick_count.is_multiple_of(2) {
-                        tx.send(AppEvent::ControlsRefreshed);
-                        tx.send(AppEvent::TaskMgrTick);
-                    }
-                    if tick_count.is_multiple_of(3)
-                        && let Some(cur) = crate::panels::clipboard::read_system_clipboard()
+                    std::thread::sleep(Duration::from_millis(3000));
+                    if let Some(cur) = crate::panels::clipboard::read_system_clipboard()
                         && !cur.is_empty()
                         && cur != last_clip
                     {
                         last_clip = cur.clone();
-                        tx.send(AppEvent::ClipboardUpdated(cur));
+                        tx_clip.send(AppEvent::ClipboardUpdated(cur));
                     }
                 }
             })
@@ -260,6 +353,13 @@ impl App {
         }
     }
 
+    fn update_taskmgr_flag(&self) {
+        self.taskmgr_active.store(
+            self.open && self.active_panel == PanelId::TaskMgr,
+            Ordering::Relaxed,
+        );
+    }
+
     pub fn set_open(&mut self, next_open: bool) {
         if self.open == next_open {
             return;
@@ -278,6 +378,7 @@ impl App {
         } else {
             self.panels.get_mut(self.active_panel).on_close(&mut ctx);
         }
+        self.update_taskmgr_flag();
         self.island_dirty = true;
     }
 
@@ -299,6 +400,7 @@ impl App {
         self.active_panel = next;
         self.open = true;
         self.panels.get_mut(self.active_panel).on_open(&mut ctx);
+        self.update_taskmgr_flag();
         self.island_dirty = true;
     }
 
@@ -313,27 +415,41 @@ impl App {
             changed = true;
             match &ev {
                 AppEvent::Quit => self.quit = true,
+                AppEvent::Redraw => self.island_dirty = true,
                 AppEvent::ConfigReloaded => {
+                    let prev_hide = self.cfg.dock.enabled && self.cfg.dock.hide_system_bar;
                     self.cfg = config::load_or_create_config();
+                    self.panels.settings.sync_from_config(&self.cfg);
                     self.dock.sync_pins_and_running(
                         &self.cfg.dock,
                         &self.desktop_apps,
                         &self.desktop_state.running_classes,
                         self.desktop_state.active_app.as_deref(),
                     );
+                    let next_hide = self.cfg.dock.enabled && self.cfg.dock.hide_system_bar;
+                    if prev_hide != next_hide {
+                        spawn_sysbar_sync(next_hide);
+                    }
+                    self.island_dirty = true;
+                    self.dock.dirty = true;
+                }
+                AppEvent::SyncSystemBar(hide) => {
+                    spawn_sysbar_sync(*hide);
+                    self.dock.dirty = true;
                 }
                 AppEvent::ReminderFired { title } => {
-                    if self.cfg.popups.reminders {
+                    if self.cfg.popups.reminders && !self.panels.controls.state.dnd {
                         self.popups.push(
                             PopupKind::Reminder {
                                 title: title.clone(),
                             },
                             self.open,
                         );
+                        self.island_dirty = true;
                     }
                 }
                 AppEvent::NotificationAdded { app, title, body } => {
-                    if self.cfg.popups.notifications {
+                    if self.cfg.popups.notifications && !self.panels.controls.state.dnd {
                         self.popups.push(
                             PopupKind::Notification {
                                 app: app.clone(),
@@ -343,6 +459,66 @@ impl App {
                             self.open,
                         );
                     }
+                    self.island_dirty = true;
+                }
+                AppEvent::ControlsLoaded(snap) => {
+                    if self.dock.battery != snap.battery || self.dock.mic_muted != snap.mic_muted {
+                        self.dock.battery = snap.battery;
+                        self.dock.mic_muted = snap.mic_muted;
+                        self.dock.dirty = true;
+                    }
+                    if self.controls_baseline_seen && !self.open {
+                        if ((snap.volume - self.prev_snap.volume).abs() > 0.015
+                            || snap.muted != self.prev_snap.muted)
+                            && self.cfg.popups.volume
+                        {
+                            self.popups.push(
+                                PopupKind::Volume {
+                                    level: snap.volume,
+                                    muted: snap.muted,
+                                },
+                                false,
+                            );
+                            self.island_dirty = true;
+                        } else if snap.has_brightness
+                            && (snap.brightness - self.prev_snap.brightness).abs() > 0.015
+                            && self.cfg.popups.brightness
+                        {
+                            self.popups.push(
+                                PopupKind::Brightness {
+                                    level: snap.brightness,
+                                },
+                                false,
+                            );
+                            self.island_dirty = true;
+                        } else if snap.mic_muted != self.prev_snap.mic_muted && self.cfg.popups.mic
+                        {
+                            self.popups.push(
+                                PopupKind::Mic {
+                                    muted: snap.mic_muted,
+                                },
+                                false,
+                            );
+                            self.island_dirty = true;
+                        } else if let Some(bat) = snap.battery
+                            && self
+                                .prev_snap
+                                .battery
+                                .is_some_and(|p| p.charging != bat.charging)
+                            && self.cfg.popups.battery
+                        {
+                            self.popups.push(
+                                PopupKind::Battery {
+                                    percent: bat.percent,
+                                    charging: bat.charging,
+                                },
+                                false,
+                            );
+                            self.island_dirty = true;
+                        }
+                    }
+                    self.prev_snap = snap.clone();
+                    self.controls_baseline_seen = true;
                 }
                 AppEvent::FileDropped(paths) => {
                     self.panels.shelf.add_paths(paths.clone());
@@ -354,21 +530,45 @@ impl App {
                 _ => {}
             }
 
-            let theme = self.cfg.theme_colors();
-            let lang = self.cfg.lang();
-            let mut ctx = PanelCtx {
-                cfg: &mut self.cfg,
-                tx: &self.tx,
-                theme: &theme,
-                lang,
+            let target_panel: Option<PanelId> = match &ev {
+                AppEvent::MprisUpdated
+                | AppEvent::MprisLoaded { .. }
+                | AppEvent::LyricsFetched { .. } => Some(PanelId::Music),
+                AppEvent::WeatherLoaded { .. }
+                | AppEvent::WeatherFailed(_)
+                | AppEvent::DrivesLoaded(_) => Some(PanelId::Widgets),
+                AppEvent::CalendarSynced | AppEvent::CalendarEventsLoaded(_) => {
+                    Some(PanelId::Calendar)
+                }
+                AppEvent::WallpapersFetched { .. } => Some(PanelId::Wallpapers),
+                AppEvent::ClipboardUpdated(_) => Some(PanelId::Clipboard),
+                AppEvent::NotificationAdded { .. } => Some(PanelId::Notifications),
+                AppEvent::ControlsRefreshed
+                | AppEvent::ControlsLoaded(_)
+                | AppEvent::WifiNetworksLoaded(_)
+                | AppEvent::BtDevicesLoaded(_) => Some(PanelId::Controls),
+                AppEvent::TaskMgrTick | AppEvent::TaskMgrSampled { .. } => Some(PanelId::TaskMgr),
+                AppEvent::ToolsStatus(_) | AppEvent::ToolsFilePicked(_) => Some(PanelId::Tools),
+                AppEvent::ShelfFilesPicked(_) => Some(PanelId::Shelf),
+                AppEvent::ScreenTimeTick { .. } => Some(PanelId::ScreenTime),
+                _ => None,
             };
-            for id in PanelId::TABS {
-                if self.panels.get_mut(id).on_event(&ev, &mut ctx) {
+
+            if let Some(pid) = target_panel {
+                let theme = self.cfg.theme_colors();
+                let lang = self.cfg.lang();
+                let mut ctx = PanelCtx {
+                    cfg: &mut self.cfg,
+                    tx: &self.tx,
+                    theme: &theme,
+                    lang,
+                };
+                if self.panels.get_mut(pid).on_event(&ev, &mut ctx)
+                    && (self.active_panel == pid
+                        || matches!(pid, PanelId::Music | PanelId::Notifications))
+                {
                     self.island_dirty = true;
                 }
-            }
-            if self.panels.settings.on_event(&ev, &mut ctx) {
-                self.island_dirty = true;
             }
         }
         changed
@@ -407,8 +607,24 @@ impl App {
                     self.dragging_slider = Some(act);
                 }
             }
+            Action::ToolsScreenshotArea
+            | Action::ToolsScreenshotWindow
+            | Action::ToolsScreenshotFull => {
+                self.dispatch_panel_action(&action);
+                self.set_open(false);
+            }
             other => {
                 self.dispatch_panel_action(&other);
+                if matches!(
+                    other,
+                    Action::SettingsToggleDock
+                        | Action::SettingsSetDockEdge(_)
+                        | Action::SettingsToggleDockFloating
+                        | Action::SettingsToggleHideSystemBar
+                        | Action::SettingsSetDockHide(_)
+                ) {
+                    self.dock.dirty = true;
+                }
             }
         }
     }
@@ -462,7 +678,6 @@ impl App {
         let theme = self.cfg.theme_colors();
         let lang = self.cfg.lang();
 
-        // Hide completely in OLED IdleMode::Hidden unless hovered/open/popup
         let hidden_oled = !self.open
             && self.popups.active.is_none()
             && !self.hovered
@@ -483,13 +698,17 @@ impl App {
             }
         }
 
-        let input_rect = Some(RectF::new(
-            (rect.x - 4.0).max(0.0),
-            0.0,
-            rect.w + 8.0,
-            (rect.bottom() + 6.0).max(18.0),
-        ));
-        let want_kb = self.open && self.panels.get(self.active_panel).holds_open();
+        let input_rect = if self.is_island_hidden_fullscreen() {
+            Some(RectF::new((surf_w - 140.0) * 0.5, 0.0, 140.0, 6.0))
+        } else {
+            Some(RectF::new(
+                (rect.x - 4.0).max(0.0),
+                0.0,
+                rect.w + 8.0,
+                (rect.bottom() + 6.0).max(18.0),
+            ))
+        };
+        let want_kb = self.open && self.panels.get(self.active_panel).wants_keyboard();
         let bgra = self.island_painter.to_bgra_premul();
         (w_px, h_px, input_rect, want_kb, bgra)
     }
@@ -622,6 +841,12 @@ impl App {
     }
 
     fn draw_expanded_contents(&mut self, rect: RectF, sh: f32, theme: &ThemeColors, lang: Lang) {
+        if rect.h < 56.0 || rect.w < 260.0 {
+            return;
+        }
+        if self.active_panel == PanelId::Settings {
+            self.panels.settings.sync_from_config(&self.cfg);
+        }
         let tabs = panel_order(&self.cfg.panels);
         let body_x = rect.x + sh + 12.0;
         let body_w = (rect.w - 2.0 * sh - 24.0).max(200.0);
@@ -670,13 +895,12 @@ impl App {
         self.island_hits
             .push(HitRegion::new(set_r, Action::OpenSettings));
 
-        // Panel content area
-        let content_area = RectF::new(
-            body_x + 4.0,
-            rect.y + 42.0,
-            body_w - 8.0,
-            (rect.bottom() - rect.y - 54.0).max(120.0),
-        );
+        // Panel content area (wait until shell height is large enough to avoid painting past border)
+        let content_h = rect.bottom() - rect.y - 54.0;
+        if content_h < 130.0 {
+            return;
+        }
+        let content_area = RectF::new(body_x + 4.0, rect.y + 42.0, body_w - 8.0, content_h);
         self.panels.get_mut(self.active_panel).draw(
             &mut self.island_painter,
             content_area,
@@ -687,7 +911,18 @@ impl App {
     }
 }
 
-use chrono::Datelike;
+fn spawn_sysbar_sync(hide: bool) {
+    std::thread::Builder::new()
+        .name("sysbar-sync".into())
+        .spawn(move || {
+            if hide {
+                let _ = sysbar::hide_system_bar();
+            } else {
+                let _ = sysbar::restore_system_bar();
+            }
+        })
+        .ok();
+}
 
 impl PlatformHost for App {
     fn handle_input(&mut self, input: PlatformInput) {
@@ -773,8 +1008,33 @@ impl PlatformHost for App {
                             Action::DockClock => {
                                 self.switch_panel(PanelId::Calendar);
                             }
+                            Action::DockOpenControls => {
+                                self.switch_panel(PanelId::Controls);
+                            }
+                            Action::DockToggleMic => {
+                                self.dock.mic_muted = !self.dock.mic_muted;
+                                self.panels.controls.state.mic_muted = self.dock.mic_muted;
+                                crate::panels::controls::set_mic_mute(self.dock.mic_muted);
+                                self.dock.dirty = true;
+                                if !self.open && self.cfg.popups.mic {
+                                    self.popups.push(
+                                        PopupKind::Mic {
+                                            muted: self.dock.mic_muted,
+                                        },
+                                        false,
+                                    );
+                                    self.island_dirty = true;
+                                }
+                            }
                             Action::DockLaunchApp(idx) => {
-                                self.dock.launch_item(idx);
+                                if let Some(item) = self.dock.items.get(idx)
+                                    && item.running
+                                    && let Some(cls) = item.wm_class.clone()
+                                {
+                                    self.pending_activate = Some(cls);
+                                } else {
+                                    self.dock.launch_item(idx);
+                                }
                             }
                             _ => {}
                         }
@@ -835,9 +1095,8 @@ impl PlatformHost for App {
                 self.switch_panel(PanelId::Shelf);
             }
             PlatformInput::DesktopState(ws) => {
-                if let Some(app_cls) = &ws.active_app {
-                    self.panels.screentime.record_seconds(app_cls, 1);
-                }
+                let prev_full = self.desktop_state.has_fullscreen;
+                let prev_max = self.desktop_state.has_maximized;
                 self.dock.sync_pins_and_running(
                     &self.cfg.dock,
                     &self.desktop_apps,
@@ -845,7 +1104,12 @@ impl PlatformHost for App {
                     ws.active_app.as_deref(),
                 );
                 self.desktop_state = ws;
-                self.island_dirty = true;
+                if prev_full != self.desktop_state.has_fullscreen
+                    || prev_max != self.desktop_state.has_maximized
+                {
+                    self.island_dirty = true;
+                    self.dock.dirty = true;
+                }
             }
             PlatformInput::MonitorChanged(_) => {
                 self.island_dirty = true;
@@ -856,6 +1120,20 @@ impl PlatformHost for App {
 
     fn tick(&mut self, dt_secs: f32) -> bool {
         let mut changed = self.drain_events();
+
+        // Accurate wall-clock screen time recording + batched disk flushes
+        if self.last_screentime_tick.elapsed() >= Duration::from_secs(1) {
+            let secs = self.last_screentime_tick.elapsed().as_secs();
+            self.last_screentime_tick += Duration::from_secs(secs);
+            if let Some(ref active_app) = self.desktop_state.active_app {
+                self.panels.screentime.record_seconds(active_app, secs);
+            }
+            self.panels.screentime.flush_if_due(false);
+            self.panels.notes.flush_if_due(false);
+        }
+
+        // Interpolate active track progress smoothly between 1.2s MPRIS polls
+        self.panels.music.advance_playback(dt_secs);
 
         // Hover expand / collapse timers
         if !self.open
@@ -879,9 +1157,11 @@ impl PlatformHost for App {
         }
 
         if self.popups.tick(self.cfg.popups.duration_ms, self.open) {
+            self.island_dirty = true;
             changed = true;
         }
         if self.panels.widgets.tick_timer(&self.tx) {
+            self.island_dirty = true;
             changed = true;
         }
         self.panels.calendar.check_due_reminders(&self.tx);
@@ -890,15 +1170,18 @@ impl PlatformHost for App {
         let min = Local::now().timestamp() / 60;
         if min != self.last_minute_drawn {
             self.last_minute_drawn = min;
-            changed = true;
+            self.island_dirty = true;
             self.dock.dirty = true;
+            changed = true;
         }
 
         let sc = self.current_size_class();
         let (tw, th) = island_size_dip(&self.cfg.island, sc);
         self.width_spring.set_target(tw);
         self.height_spring.set_target(th);
-        if self.width_spring.step(dt_secs) || self.height_spring.step(dt_secs) {
+        let w_anim = self.width_spring.step(dt_secs);
+        let h_anim = self.height_spring.step(dt_secs);
+        if w_anim || h_anim {
             self.island_dirty = true;
             changed = true;
         }
@@ -906,7 +1189,11 @@ impl PlatformHost for App {
             self.island_dirty = true;
             changed = true;
         }
-        if self.open && self.panels.get(self.active_panel).tick_ms().is_some() {
+        if self.open
+            && let Some(interval_ms) = self.panels.get(self.active_panel).tick_ms()
+            && self.last_panel_tick.elapsed() >= Duration::from_millis(u64::from(interval_ms))
+        {
+            self.last_panel_tick = Instant::now();
             self.island_dirty = true;
             changed = true;
         }
@@ -951,5 +1238,51 @@ impl PlatformHost for App {
 
     fn should_quit(&self) -> bool {
         self.quit
+    }
+
+    fn dock_spec(&self) -> Option<DockSurfaceSpec> {
+        if !self.cfg.dock.enabled {
+            return None;
+        }
+        Some(DockSurfaceSpec {
+            edge: self.cfg.dock.edge,
+            width_dip: self.dock.surface_width_dip(&self.cfg.dock),
+            height_dip: self.dock.surface_height_dip(&self.cfg.dock),
+            floating: self.cfg.dock.floating,
+            reserve_space: self.cfg.dock.hide == DockHide::Never,
+            auto_hide: matches!(self.cfg.dock.hide, DockHide::Auto | DockHide::OnMaximize),
+        })
+    }
+
+    fn dock_visible(&self) -> bool {
+        if !self.cfg.dock.enabled || self.desktop_state.has_fullscreen {
+            return false;
+        }
+        match self.cfg.dock.hide {
+            DockHide::Never => true,
+            DockHide::OnMaximize => !self.desktop_state.has_maximized,
+            DockHide::Auto => {
+                self.open
+                    || self.dock.hover_pos.is_some()
+                    || self.desktop_state.active_app.is_none()
+            }
+        }
+    }
+
+    fn take_pending_activate(&mut self) -> Option<String> {
+        self.pending_activate.take()
+    }
+
+    fn is_island_hidden_fullscreen(&self) -> bool {
+        !self.open
+            && !self.hovered
+            && self.popups.active.is_none()
+            && self.cfg.island.hide_in_fullscreen
+            && self.desktop_state.has_fullscreen
+    }
+
+    fn on_shutdown(&mut self) {
+        self.panels.screentime.flush_if_due(true);
+        self.panels.notes.flush_if_due(true);
     }
 }

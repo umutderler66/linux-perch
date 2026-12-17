@@ -84,12 +84,14 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "tools.fullscreen" => "Tam Ekran",
         "tools.convert" => "Yerel Dönüştürücü",
         "tools.pick_file" => "Dönüştürmek için dosya bırakın veya seçin",
+        "tools.pick_btn" => "Dosya seç",
         "tools.converted" => "Orijinal dosyanın yanına kaydedildi",
 
         // File Shelf
         "shelf.copy" => "Kopyala",
         "shelf.move" => "Taşı",
-        "shelf.empty" => "Burada tutmak istediğiniz dosyaları adaya bırakın",
+        "shelf.add" => "+ Ekle",
+        "shelf.empty" => "Dosyaları adaya bırakın veya + Ekle'ye tıklayın",
         "shelf.clear" => "Temizle",
 
         // Task Manager
@@ -128,6 +130,8 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "ctrl.on" => "Açık",
         "ctrl.off" => "Kapalı",
         "ctrl.unavailable" => "Kullanılamıyor",
+        "ctrl.scanning" => "Taranıyor…",
+        "ctrl.empty" => "Öğe bulunamadı",
 
         // Popups
         "popup.volume" => "Ses",
@@ -154,9 +158,11 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.theme" => "Tema",
         "set.opacity" => "Saydamlık",
         "set.idle" => "Kapalı görünüm",
-        "set.dock_enable" => "Glass Dock'u Aç",
+        "set.dock_enable" => "Glass Dock",
         "set.dock_edge" => "Dock konumu",
         "set.dock_floating" => "Yüzen dock",
+        "set.hide_sysbar" => "Mevcut alt barı gizle",
+        "set.dock_hide" => "Otomatik gizle",
         "set.version" => "Sürüm",
         "set.data_dir" => "Ayar ve veriler yerelde saklanır",
         _ => return None,

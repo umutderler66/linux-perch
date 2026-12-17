@@ -56,13 +56,22 @@ impl WidgetsPanel {
             weather: None,
             weather_error: None,
             weather_loading: false,
-            drives: read_mounted_drives(),
+            drives: Vec::new(),
             timer_total_secs: 25 * 60,
             timer_rem_secs: 25 * 60,
             timer_running: false,
             timer_last_tick: None,
             timer_finished_event: false,
         }
+    }
+
+    pub fn spawn_drives_refresh(&self, tx: EventSender) {
+        std::thread::Builder::new()
+            .name("drives-poll".into())
+            .spawn(move || {
+                tx.send(AppEvent::DrivesLoaded(read_mounted_drives()));
+            })
+            .ok();
     }
 
     pub fn set_demo_data(&mut self) {
@@ -149,7 +158,7 @@ impl Panel for WidgetsPanel {
     }
 
     fn on_open(&mut self, ctx: &mut PanelCtx) {
-        self.drives = read_mounted_drives();
+        self.spawn_drives_refresh(ctx.tx.clone());
         if self.weather.is_none() {
             self.fetch_weather(&ctx.cfg.weather.city, ctx.tx.clone());
         }
@@ -454,6 +463,10 @@ impl Panel for WidgetsPanel {
 
     fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
         match event {
+            AppEvent::DrivesLoaded(drives) => {
+                self.drives = drives.clone();
+                true
+            }
             AppEvent::WeatherLoaded {
                 city,
                 temp_c,
@@ -509,11 +522,16 @@ fn weather_icon(code: u32) -> Icon {
 }
 
 fn query_open_meteo(city: &str) -> Result<WeatherData, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
     let geo_url = format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&format=json",
         city.replace(' ', "+")
     );
-    let mut geo_resp = ureq::get(&geo_url)
+    let mut geo_resp = agent
+        .get(&geo_url)
         .call()
         .map_err(|_| "Offline".to_string())?;
     let geo_body = geo_resp
@@ -544,7 +562,8 @@ fn query_open_meteo(city: &str) -> Result<WeatherData, String> {
     let wx_url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min&timezone=auto"
     );
-    let mut wx_resp = ureq::get(&wx_url)
+    let mut wx_resp = agent
+        .get(&wx_url)
         .call()
         .map_err(|_| "Offline".to_string())?;
     let wx_body = wx_resp

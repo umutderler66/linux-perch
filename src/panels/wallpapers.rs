@@ -48,38 +48,7 @@ impl WallpapersPanel {
     fn load_local_or_procedural(&mut self) {
         let dir = config::data_dir().join("wallpapers");
         let _ = std::fs::create_dir_all(&dir);
-        let palettes = [
-            (
-                "Dusk Ridge",
-                Rgba(58, 36, 84, 255),
-                Rgba(210, 120, 134, 255),
-            ),
-            (
-                "Nordic Mist",
-                Rgba(24, 48, 68, 255),
-                Rgba(74, 158, 178, 255),
-            ),
-            (
-                "Deep Nebula",
-                Rgba(18, 20, 44, 255),
-                Rgba(114, 72, 208, 255),
-            ),
-            (
-                "Pine Valley",
-                Rgba(18, 44, 34, 255),
-                Rgba(78, 176, 128, 255),
-            ),
-            (
-                "Solar Ember",
-                Rgba(46, 22, 28, 255),
-                Rgba(234, 126, 86, 255),
-            ),
-            (
-                "Slate Horizon",
-                Rgba(30, 36, 48, 255),
-                Rgba(96, 126, 168, 255),
-            ),
-        ];
+        let palettes = palettes_for_section(&self.section);
         self.entries = palettes
             .into_iter()
             .enumerate()
@@ -108,13 +77,17 @@ impl WallpapersPanel {
             .name("wallpapers".into())
             .spawn(move || {
                 let _ = std::fs::create_dir_all(&dir);
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_global(Some(std::time::Duration::from_secs(6)))
+                    .build()
+                    .into();
                 let mut paths = Vec::new();
                 for i in 1..=3 {
                     let seed = format!("linuxperch-{section}-{i}");
-                    let url = format!("https://picsum.photos/seed/{seed}/1280/720");
+                    let url = format!("https://picsum.photos/seed/{seed}/1920/1080");
                     let dest = dir.join(format!("{seed}.jpg"));
                     if !dest.exists()
-                        && let Ok(mut resp) = ureq::get(&url).call()
+                        && let Ok(mut resp) = agent.get(&url).call()
                         && let Ok(bytes) = resp.body_mut().read_to_vec()
                     {
                         let _ = std::fs::write(&dest, &bytes);
@@ -208,7 +181,7 @@ impl Panel for WallpapersPanel {
         }
     }
 
-    fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
+    fn on_action(&mut self, action: &Action, _ctx: &mut PanelCtx) -> bool {
         match action {
             Action::WallpaperSection(sec) => {
                 self.section = sec.clone();
@@ -216,18 +189,34 @@ impl Panel for WallpapersPanel {
                 true
             }
             Action::WallpaperRefresh => {
-                self.fetch_online(ctx.tx.clone());
+                self.fetch_online(_ctx.tx.clone());
                 true
             }
             Action::WallpaperApply(path) => {
-                if let Some(entry) = self.entries.iter().find(|e| &e.path == path) {
-                    if !path.exists() {
-                        let _ =
-                            save_rgba_png(path, &entry.thumb_rgba, entry.thumb_w, entry.thumb_h);
-                    }
+                if let Some((idx, entry)) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| &e.path == path)
+                {
                     let colors = extract_theme_from_rgba(&entry.thumb_rgba);
                     config::set_wallpaper_theme(colors);
-                    apply_linux_wallpaper(path);
+                    let dest = path.clone();
+                    let section = self.section.clone();
+                    let is_procedural = dest.extension().and_then(|e| e.to_str()) == Some("png");
+                    std::thread::Builder::new()
+                        .name("wall-apply".into())
+                        .spawn(move || {
+                            if is_procedural && !dest.exists() {
+                                let palettes = palettes_for_section(&section);
+                                if let Some((_, c1, c2)) = palettes.get(idx) {
+                                    let (rgba, w, h) = make_gradient_thumb(1920, 1080, *c1, *c2);
+                                    let _ = save_rgba_png(&dest, &rgba, w, h);
+                                }
+                            }
+                            apply_linux_wallpaper(&dest);
+                        })
+                        .ok();
                 }
                 true
             }
@@ -259,6 +248,143 @@ impl Panel for WallpapersPanel {
             return true;
         }
         false
+    }
+}
+
+fn palettes_for_section(sec: &str) -> [(&'static str, Rgba, Rgba); 6] {
+    match sec {
+        "nature" => [
+            (
+                "Alpine Moss",
+                Rgba(16, 48, 34, 255),
+                Rgba(88, 178, 122, 255),
+            ),
+            (
+                "Misty Fjord",
+                Rgba(22, 52, 66, 255),
+                Rgba(92, 168, 174, 255),
+            ),
+            (
+                "Amber Autumn",
+                Rgba(62, 30, 18, 255),
+                Rgba(218, 134, 64, 255),
+            ),
+            (
+                "Cedar Canopy",
+                Rgba(18, 42, 24, 255),
+                Rgba(108, 164, 92, 255),
+            ),
+            (
+                "Glacier Dawn",
+                Rgba(28, 44, 68, 255),
+                Rgba(148, 198, 224, 255),
+            ),
+            (
+                "Meadow Dusk",
+                Rgba(34, 48, 36, 255),
+                Rgba(166, 172, 98, 255),
+            ),
+        ],
+        "space" => [
+            (
+                "Orion Nebula",
+                Rgba(14, 14, 38, 255),
+                Rgba(134, 64, 214, 255),
+            ),
+            (
+                "Event Horizon",
+                Rgba(8, 10, 22, 255),
+                Rgba(38, 122, 214, 255),
+            ),
+            ("Supernova", Rgba(36, 12, 34, 255), Rgba(236, 92, 118, 255)),
+            (
+                "Cyan Pulsar",
+                Rgba(10, 24, 42, 255),
+                Rgba(38, 218, 228, 255),
+            ),
+            (
+                "Crimson Titan",
+                Rgba(28, 14, 22, 255),
+                Rgba(198, 86, 62, 255),
+            ),
+            ("Andromeda", Rgba(16, 18, 46, 255), Rgba(114, 142, 242, 255)),
+        ],
+        "minimal" => [
+            ("Obsidian Ash", Rgba(18, 18, 22, 255), Rgba(46, 48, 58, 255)),
+            ("Slate Silk", Rgba(28, 34, 44, 255), Rgba(74, 88, 112, 255)),
+            (
+                "Warm Charcoal",
+                Rgba(30, 26, 26, 255),
+                Rgba(82, 72, 68, 255),
+            ),
+            ("Midnight Ink", Rgba(12, 16, 28, 255), Rgba(36, 54, 88, 255)),
+            ("Sandstone", Rgba(44, 38, 34, 255), Rgba(112, 98, 86, 255)),
+            ("Graphite", Rgba(24, 26, 30, 255), Rgba(64, 70, 82, 255)),
+        ],
+        "daily" => [
+            (
+                "Sunrise Gold",
+                Rgba(64, 32, 46, 255),
+                Rgba(246, 174, 96, 255),
+            ),
+            (
+                "Bosphorus Blue",
+                Rgba(18, 36, 66, 255),
+                Rgba(56, 184, 214, 255),
+            ),
+            (
+                "Sakura Breeze",
+                Rgba(58, 28, 52, 255),
+                Rgba(242, 152, 188, 255),
+            ),
+            (
+                "Emerald Tide",
+                Rgba(16, 46, 44, 255),
+                Rgba(48, 204, 168, 255),
+            ),
+            (
+                "Twilight Plum",
+                Rgba(38, 22, 54, 255),
+                Rgba(184, 108, 222, 255),
+            ),
+            (
+                "Cobalt Wave",
+                Rgba(20, 28, 62, 255),
+                Rgba(92, 146, 246, 255),
+            ),
+        ],
+        _ => [
+            (
+                "Dusk Ridge",
+                Rgba(58, 36, 84, 255),
+                Rgba(210, 120, 134, 255),
+            ),
+            (
+                "Nordic Mist",
+                Rgba(24, 48, 68, 255),
+                Rgba(74, 158, 178, 255),
+            ),
+            (
+                "Deep Nebula",
+                Rgba(18, 20, 44, 255),
+                Rgba(114, 72, 208, 255),
+            ),
+            (
+                "Pine Valley",
+                Rgba(18, 44, 34, 255),
+                Rgba(78, 176, 128, 255),
+            ),
+            (
+                "Solar Ember",
+                Rgba(46, 22, 28, 255),
+                Rgba(234, 126, 86, 255),
+            ),
+            (
+                "Slate Horizon",
+                Rgba(30, 36, 48, 255),
+                Rgba(96, 126, 168, 255),
+            ),
+        ],
     }
 }
 

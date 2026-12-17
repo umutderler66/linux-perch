@@ -6,7 +6,7 @@ use clap::{Parser, ValueEnum};
 use linux_perch::app::App;
 use linux_perch::config::{self, BackendChoice};
 use linux_perch::events::EventSender;
-use linux_perch::platform::{self, DockSurfaceSpec, desktop, wayland, x11};
+use linux_perch::platform::{self, DockSurfaceSpec, desktop, sysbar, wayland, x11};
 use linux_perch::shots;
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
@@ -35,6 +35,18 @@ struct Cli {
     /// Disable Glass Dock regardless of config
     #[arg(long)]
     no_dock: bool,
+
+    /// Keep the desktop's native dock/panel visible when Glass Dock is enabled
+    #[arg(long)]
+    keep_system_bar: bool,
+
+    /// Force-hide the desktop's native dock/panel while Glass Dock is active
+    #[arg(long)]
+    hide_system_bar: bool,
+
+    /// Restore any previously hidden native dock/panel and exit
+    #[arg(long)]
+    restore_system_bar: bool,
 
     /// Start expanded on the Settings tab
     #[arg(long)]
@@ -79,8 +91,20 @@ fn main() {
         return;
     }
 
+    if cli.restore_system_bar {
+        match sysbar::restore_system_bar() {
+            Ok(true) => println!("Restored native desktop dock/bar."),
+            Ok(false) => println!("No hidden desktop bar state found."),
+            Err(e) => {
+                eprintln!("Failed to restore system bar: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if cli.install_autostart {
-        match desktop::install_autostart() {
+        match desktop::install_autostart_with_dock(cli.dock) {
             Ok(p) => println!("Installed autostart entry at {}", p.display()),
             Err(e) => {
                 eprintln!("Failed to install autostart: {e}");
@@ -127,6 +151,11 @@ fn main() {
     } else if cli.no_dock {
         cfg.dock.enabled = false;
     }
+    if cli.keep_system_bar {
+        cfg.dock.hide_system_bar = false;
+    } else if cli.hide_system_bar {
+        cfg.dock.hide_system_bar = true;
+    }
 
     let backend = match cli.backend {
         Some(BackendArg::Auto) => BackendChoice::Auto,
@@ -143,6 +172,12 @@ fn main() {
         log::info!("Headless frame rendered cleanly ({w}x{h})");
         return;
     }
+
+    platform::install_signal_handlers();
+
+    // Sync native bar hiding (and recover any leftover state from an earlier unclean exit).
+    let mut sysbar_guard = sysbar::SystemBarGuard::new();
+    sysbar_guard.sync(cfg.dock.enabled && cfg.dock.hide_system_bar && cli.smoke_exit_ms.is_none());
 
     let (mut tx, rx) = EventSender::channel();
     let mut wake_source = None;
@@ -163,7 +198,12 @@ fn main() {
             edge: app.cfg.dock.edge,
             width_dip: app.dock.surface_width_dip(&app.cfg.dock),
             height_dip: app.dock.surface_height_dip(&app.cfg.dock),
+            floating: app.cfg.dock.floating,
             reserve_space: app.cfg.dock.hide == config::DockHide::Never,
+            auto_hide: matches!(
+                app.cfg.dock.hide,
+                config::DockHide::Auto | config::DockHide::OnMaximize
+            ),
         })
     } else {
         None
@@ -183,10 +223,14 @@ fn main() {
             smoke_exit_ms: cli.smoke_exit_ms,
         };
         match wayland::run(host, wl_opts, wake_source) {
-            Ok(()) => return,
+            Ok(()) => {
+                drop(sysbar_guard);
+                return;
+            }
             Err((err, returned_host)) => {
                 if backend == BackendChoice::Wayland {
                     eprintln!("Wayland backend failed: {err}");
+                    drop(sysbar_guard);
                     std::process::exit(1);
                 }
                 log::warn!("Wayland unavailable ({err}); falling back to X11");
@@ -206,7 +250,10 @@ fn main() {
         smoke_exit_ms: cli.smoke_exit_ms,
     };
 
-    if let Err(e) = x11::run(host.as_mut(), x11_opts) {
+    let res = x11::run(host.as_mut(), x11_opts);
+    host.on_shutdown();
+    drop(sysbar_guard);
+    if let Err(e) = res {
         eprintln!("Failed to start display backend: {e}");
         std::process::exit(1);
     }

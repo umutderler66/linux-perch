@@ -9,6 +9,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 pub enum AppEvent {
     ConfigReloaded,
     MprisUpdated,
+    MprisLoaded {
+        state: crate::platform::dbus::MprisState,
+        art: Option<(String, Vec<u8>, u32, u32, crate::config::Rgba)>,
+    },
     LyricsFetched {
         track_key: String,
         lines: Vec<(u64, String)>,
@@ -23,6 +27,7 @@ pub enum AppEvent {
     },
     WeatherFailed(String),
     CalendarSynced,
+    CalendarEventsLoaded(Vec<crate::panels::calendar::CalendarEvent>),
     WallpapersFetched {
         section: String,
         paths: Vec<(String, PathBuf)>,
@@ -34,7 +39,20 @@ pub enum AppEvent {
         body: String,
     },
     ControlsRefreshed,
+    ControlsLoaded(crate::panels::controls::ControlsSnapshot),
+    WifiNetworksLoaded(Vec<(String, bool)>),
+    BtDevicesLoaded(Vec<(String, String, bool)>),
     TaskMgrTick,
+    TaskMgrSampled {
+        cpu_frac: f32,
+        mem_frac: f32,
+        procs: Vec<crate::panels::taskmgr::ProcEntry>,
+    },
+    DrivesLoaded(Vec<crate::panels::widgets::DriveInfo>),
+    ToolsStatus(String),
+    ToolsFilePicked(PathBuf),
+    ShelfFilesPicked(Vec<PathBuf>),
+    SyncSystemBar(bool),
     ScreenTimeTick {
         active_app: String,
     },
