@@ -114,6 +114,18 @@ cargo build --release
 
 ---
 
+## Hata Bildirimi ve Destek
+
+Kurulum veya kullanım sırasında bir sorun yaşarsanız [GitHub Issues](https://github.com/umutderler66/linux-perch/issues/new/choose) sayfasından hata bildirimi açabilirsiniz.
+
+Sorunun hızlıca çözülebilmesi için lütfen terminalde aşağıdaki tanılama komutunu çalıştırıp çıktısını (ve varsa `/tmp/linux-perch.log` içindeki hata satırlarını) bildiriminize ekleyin:
+
+```bash
+linux-perch --check-env
+```
+
+---
+
 ## Geliştirici, Teşekkür ve Lisans
 
 - **Geliştirici:** [umutderler66](https://github.com/umutderler66)

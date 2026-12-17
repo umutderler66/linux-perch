@@ -1,0 +1,20 @@
+name: "Feature Request / Özellik İsteği"
+description: "Suggest an idea or improvement for linux-perch"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: "Feature Idea / Özellik Önerisi"
+      description: "Describe the feature or improvement you would like to see."
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: "Additional Context / Ek Bilgiler (Optional / İsteğe Bağlı)"
+      description: "Any mockups, desktop environment specifics, or related details."
+    validations:
+      required: false

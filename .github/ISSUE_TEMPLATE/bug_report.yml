@@ -1,0 +1,56 @@
+name: "Bug Report / Hata Bildirimi"
+description: "Report a bug or crash (includes linux-perch --check-env diagnostics)"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the issue and paste the output of `linux-perch --check-env` so we can reproduce and fix it quickly.
+        Sorunun hızlıca çözülebilmesi için lütfen durumu açıklayın ve terminalde `linux-perch --check-env` çalıştırıp çıktısını ekleyin.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "Problem & Steps to Reproduce / Sorun Açıklaması ve Adımlar"
+      description: "What happened, what did you expect, and how can we reproduce it? / Ne oldu, ne bekliyordunuz, nasıl tekrarlanır?"
+      placeholder: "e.g. Glass Dock did not appear when launching with --dock..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: check_env
+    attributes:
+      label: "`linux-perch --check-env` Output / Çıktısı"
+      description: |
+        Run `linux-perch --check-env` (or `~/.local/bin/linux-perch --check-env`) in your terminal and paste the full output here:
+        Terminalde `linux-perch --check-env` (veya `~/.local/bin/linux-perch --check-env`) komutunu çalıştırıp tüm çıktıyı buraya yapıştırın:
+      placeholder: |
+        linux-perch v1.0.0
+        Desktop environment : ubuntu:GNOME
+        Wayland display     : ...
+        X11 display         : :1
+        MPRIS players       : ...
+        Battery             : ...
+        System utilities    : ...
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: distro
+    attributes:
+      label: "Linux Distribution & Desktop Environment / Dağıtım ve Masaüstü Ortamı"
+      description: "Which distro, version, and session (Wayland or X11) are you using?"
+      placeholder: "e.g. Ubuntu 24.04 — GNOME X11"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Terminal Logs / Log Çıktısı (Optional / İsteğe Bağlı)"
+      description: "Paste any terminal output or relevant lines from `/tmp/linux-perch.log` (never include passwords or tokens)."
+      render: text
+    validations:
+      required: false

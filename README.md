@@ -129,6 +129,18 @@ cargo build --release
 
 ---
 
+## Reporting Issues & Support
+
+Found a bug or experiencing an issue? Open a report on the [GitHub Issues](https://github.com/umutderler66/linux-perch/issues/new/choose) page.
+
+When reporting a bug, please run the diagnostic command below and paste its output into your issue (along with any relevant errors from `/tmp/linux-perch.log`):
+
+```bash
+linux-perch --check-env
+```
+
+---
+
 ## Developer, Attribution & License
 
 - **Developer:** [umutderler66](https://github.com/umutderler66)
