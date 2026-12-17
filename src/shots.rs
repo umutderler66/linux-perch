@@ -168,6 +168,7 @@ fn demo_app(id: &str, name: &str, generic: &str) -> DesktopApp {
         exec: id.into(),
         icon_name: id.into(),
         icon_path: None,
+        startup_wm_class: String::new(),
         terminal: false,
     }
 }

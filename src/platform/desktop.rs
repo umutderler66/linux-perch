@@ -14,6 +14,7 @@ pub struct DesktopApp {
     pub exec: String,
     pub icon_name: String,
     pub icon_path: Option<PathBuf>,
+    pub startup_wm_class: String,
     pub terminal: bool,
 }
 
@@ -45,6 +46,7 @@ pub fn desktop_dirs() -> Vec<PathBuf> {
     dirs_list.push(PathBuf::from("/usr/local/share/applications"));
     dirs_list.push(PathBuf::from("/usr/share/applications"));
     dirs_list.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    dirs_list.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
     dirs_list
 }
 
@@ -92,6 +94,7 @@ pub fn parse_desktop_file(path: &Path, id: &str) -> Option<DesktopApp> {
     let mut comment = String::new();
     let mut exec = String::new();
     let mut icon_name = String::new();
+    let mut startup_wm_class = String::new();
     let mut no_display = false;
     let mut hidden = false;
     let mut terminal = false;
@@ -120,6 +123,9 @@ pub fn parse_desktop_file(path: &Path, id: &str) -> Option<DesktopApp> {
             "Comment" if comment.is_empty() => comment = val.to_string(),
             "Exec" => exec = strip_exec_placeholders(val),
             "Icon" => icon_name = val.to_string(),
+            "StartupWMClass" if startup_wm_class.is_empty() => {
+                startup_wm_class = val.to_string();
+            }
             "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
             "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
             "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
@@ -140,6 +146,7 @@ pub fn parse_desktop_file(path: &Path, id: &str) -> Option<DesktopApp> {
         exec,
         icon_name,
         icon_path,
+        startup_wm_class,
         terminal,
     })
 }
@@ -182,23 +189,37 @@ pub fn resolve_icon_path(icon: &str) -> Option<PathBuf> {
         "/usr/share/icons/Yaru/64x64/apps".into(),
         "/usr/share/icons/Yaru/128x128/apps".into(),
         "/usr/share/icons/Yaru/256x256/apps".into(),
+        "/usr/share/icons/Yaru/512x512/apps".into(),
         "/usr/share/icons/Papirus/48x48/apps".into(),
         "/usr/share/icons/Papirus/64x64/apps".into(),
         "/usr/share/icons/hicolor/48x48/apps".into(),
         "/usr/share/icons/hicolor/64x64/apps".into(),
         "/usr/share/icons/hicolor/128x128/apps".into(),
         "/usr/share/icons/hicolor/256x256/apps".into(),
+        "/usr/share/icons/hicolor/512x512/apps".into(),
         "/usr/share/icons/Adwaita/48x48/apps".into(),
         "/usr/share/icons/breeze/apps/48".into(),
         "/usr/share/pixmaps".into(),
         "/var/lib/snapd/desktop/icons".into(),
+        "/var/lib/flatpak/exports/share/icons/hicolor/48x48/apps".into(),
+        "/var/lib/flatpak/exports/share/icons/hicolor/64x64/apps".into(),
+        "/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps".into(),
     ];
     if let Some(data_dir) = dirs::data_local_dir() {
         bases.push(data_dir.join("icons/hicolor/48x48/apps"));
         bases.push(data_dir.join("icons/hicolor/128x128/apps"));
+        bases.push(data_dir.join("flatpak/exports/share/icons/hicolor/48x48/apps"));
+        bases.push(data_dir.join("flatpak/exports/share/icons/hicolor/128x128/apps"));
         bases.push(data_dir.join("icons"));
     }
+    let has_raster_ext = icon.ends_with(".png") || icon.ends_with(".jpg");
     for base in bases {
+        if has_raster_ext {
+            let direct_in_base = base.join(icon);
+            if direct_in_base.is_file() {
+                return Some(direct_in_base);
+            }
+        }
         for ext in ["png", "jpg"] {
             let p = base.join(format!("{icon}.{ext}"));
             if p.is_file() {

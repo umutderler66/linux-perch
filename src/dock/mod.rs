@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use chrono::Local;
 
-use crate::config::{DockCfg, Rgba, ThemeColors};
+use crate::config::{DockCfg, DockEdge, Rgba, ThemeColors};
 use crate::dock::lens::Lens;
 use crate::geometry::RectF;
 use crate::platform::dbus::BatteryInfo;
@@ -42,6 +42,7 @@ pub struct GlassDock {
     pub hits: Vec<HitRegion>,
     pub dirty: bool,
     last_centers: Vec<f32>,
+    last_vertical: bool,
 }
 
 impl Default for GlassDock {
@@ -63,6 +64,7 @@ impl GlassDock {
             hits: Vec::new(),
             dirty: true,
             last_centers: Vec::new(),
+            last_vertical: false,
         }
     }
 
@@ -213,13 +215,17 @@ impl GlassDock {
             let custom = [low.as_str()];
             let aliases: &[&str] = if builtin.is_empty() { &custom } else { builtin };
             let matched = match_desktop_app(apps, aliases, &used_desktop_indices);
+            let extra_wm = matched
+                .map(|(_, a)| a.startup_wm_class.as_str())
+                .unwrap_or("");
+            let matches_pin = |c: &str| {
+                class_matches_aliases(c, aliases)
+                    || (!extra_wm.is_empty() && c.eq_ignore_ascii_case(extra_wm))
+            };
 
-            let matched_cls = running_classes
-                .iter()
-                .find(|c| class_matches_aliases(c, aliases))
-                .cloned();
+            let matched_cls = running_classes.iter().find(|c| matches_pin(c)).cloned();
             let running = matched_cls.is_some();
-            let active = active_class.is_some_and(|c| class_matches_aliases(c, aliases));
+            let active = active_class.is_some_and(matches_pin);
 
             if is_default_preset && matched.is_none() && !running {
                 continue;
@@ -230,6 +236,9 @@ impl GlassDock {
 
             if let Some(ref mc) = matched_cls {
                 represented_classes.push(mc.to_ascii_lowercase());
+            }
+            if !extra_wm.is_empty() {
+                represented_classes.push(extra_wm.to_ascii_lowercase());
             }
 
             let (name, desktop_idx, icon_rgba, item_id) = match matched {
@@ -334,7 +343,14 @@ impl GlassDock {
         }
     }
 
+    pub fn is_vertical(cfg: &DockCfg) -> bool {
+        matches!(cfg.edge, DockEdge::Left | DockEdge::Right)
+    }
+
     pub fn surface_width_dip(&self, cfg: &DockCfg) -> f32 {
+        if Self::is_vertical(cfg) {
+            return (cfg.icon_size + 32.0).max(74.0);
+        }
         let icon_slot = cfg.icon_size + 10.0;
         let left_cluster = 92.0; // Launcher + Search
         let apps_w = self.items.len() as f32 * icon_slot;
@@ -359,6 +375,29 @@ impl GlassDock {
     }
 
     pub fn surface_height_dip(&self, cfg: &DockCfg) -> f32 {
+        if Self::is_vertical(cfg) {
+            let slot_h = cfg.icon_size + 8.0;
+            let top_cluster = 88.0;
+            let apps_h = self.items.len() as f32 * slot_h;
+            let has_tray =
+                cfg.show_clock || (cfg.show_battery && self.battery.is_some()) || cfg.show_mic;
+            let bottom_cluster = if has_tray {
+                let mut h = 38.0; // divider + chevron
+                if cfg.show_mic {
+                    h += 28.0;
+                }
+                if cfg.show_battery && self.battery.is_some() {
+                    h += 30.0;
+                }
+                if cfg.show_clock {
+                    h += 42.0;
+                }
+                h
+            } else {
+                16.0
+            };
+            return (top_cluster + apps_h + bottom_cluster + 20.0).clamp(280.0, 960.0);
+        }
         (cfg.icon_size + 38.0).max(78.0)
     }
 
@@ -366,8 +405,10 @@ impl GlassDock {
         if self.last_centers.is_empty() {
             return false;
         }
-        let hx = self.hover_pos.map(|(x, _)| x);
-        let moved = self.lens.step(hx, &self.last_centers, dt_secs);
+        let hover_axis = self
+            .hover_pos
+            .map(|(x, y)| if self.last_vertical { y } else { x });
+        let moved = self.lens.step(hover_axis, &self.last_centers, dt_secs);
         if moved {
             self.dirty = true;
         }
@@ -384,6 +425,11 @@ impl GlassDock {
     ) -> RectF {
         self.hits.clear();
         self.dirty = false;
+        self.last_vertical = Self::is_vertical(cfg);
+
+        if self.last_vertical {
+            return self.draw_vertical(p, surface_rect, cfg, theme, demo_clock);
+        }
 
         let pill_h = cfg.icon_size + 18.0;
         let pill = RectF::new(
@@ -434,29 +480,7 @@ impl GlassDock {
             let icon_y = cy - s * 0.5 - (zoom - 1.0) * 14.0;
             let box_r = RectF::new(cx - s * 0.5, icon_y, s, s);
 
-            if item.active {
-                p.fill_rounded_rect(box_r.inset(-4.0), 12.0, theme.card_hover);
-            }
-            if let Some((rgba, iw, ih)) = &item.icon_rgba {
-                p.fill_rounded_rect(box_r, s * 0.24, theme.card_bg);
-                p.draw_image_rounded(box_r, s * 0.22, rgba, *iw, *ih);
-            } else {
-                p.fill_rounded_rect(box_r, s * 0.25, item.color);
-                icons::draw_icon(p, item.icon, box_r.inset(s * 0.22), Rgba::WHITE);
-            }
-
-            if item.badge_count > 0 {
-                let badge = RectF::new(box_r.right() - 8.0, box_r.y - 4.0, 16.0, 16.0);
-                p.fill_circle(badge.cx(), badge.cy(), 8.0, Rgba(239, 68, 68, 255));
-                p.draw_text(
-                    badge,
-                    &item.badge_count.min(99).to_string(),
-                    9.5,
-                    FontWeight::Bold,
-                    Rgba::WHITE,
-                    TextAlign::Center,
-                );
-            }
+            draw_dock_item_graphic(p, box_r, s, item, theme);
 
             if item.running || item.active {
                 let dot_w = if item.active { 16.0 } else { 7.0 };
@@ -601,6 +625,234 @@ impl GlassDock {
         pill
     }
 
+    fn draw_vertical(
+        &mut self,
+        p: &mut Painter,
+        surface_rect: RectF,
+        cfg: &DockCfg,
+        theme: &ThemeColors,
+        demo_clock: Option<(&str, &str)>,
+    ) -> RectF {
+        let is_left = cfg.edge == DockEdge::Left;
+        let pill_w = (surface_rect.w - 14.0).max(58.0);
+        let pill_x = if is_left {
+            surface_rect.x + 4.0
+        } else {
+            surface_rect.right() - pill_w - 4.0
+        };
+        let pill = RectF::new(
+            pill_x,
+            surface_rect.y + 8.0,
+            pill_w,
+            (surface_rect.h - 16.0).max(200.0),
+        );
+
+        let shadow_dx = if is_left { 2.0 } else { -2.0 };
+        p.fill_rounded_rect(
+            RectF::new(pill.x + shadow_dx, pill.y + 2.0, pill.w, pill.h),
+            18.0,
+            Rgba(0, 0, 0, 70),
+        );
+        p.fill_rounded_rect(pill, 18.0, theme.tint);
+        p.stroke_rounded_rect(pill, 18.0, 1.0, theme.border);
+
+        let cx = pill.cx();
+        let mut y = pill.y + 12.0;
+
+        let launch_r = RectF::new(cx - 16.0, y, 32.0, 32.0);
+        icons::draw_icon(p, Icon::AppsGrid, launch_r.inset(5.0), theme.accent);
+        self.hits
+            .push(HitRegion::new(launch_r, Action::DockLauncher));
+        y += 38.0;
+
+        let search_r = RectF::new(cx - 16.0, y, 32.0, 32.0);
+        icons::draw_icon(p, Icon::Search, search_r.inset(5.0), theme.text);
+        self.hits.push(HitRegion::new(search_r, Action::DockSearch));
+        y += 40.0;
+
+        let show_bat = cfg.show_battery && self.battery.is_some();
+        let has_tray = cfg.show_clock || show_bat || cfg.show_mic;
+        let mut tray_h = 0.0;
+        if has_tray {
+            tray_h += 38.0;
+            if cfg.show_mic {
+                tray_h += 28.0;
+            }
+            if show_bat {
+                tray_h += 30.0;
+            }
+            if cfg.show_clock {
+                tray_h += 40.0;
+            }
+        }
+
+        let base_slot = cfg.icon_size + 8.0;
+        let avail_apps = (pill.bottom() - 10.0 - y - tray_h).max(40.0);
+        let slot_h = if self.items.is_empty() {
+            base_slot
+        } else {
+            base_slot.min((avail_apps / self.items.len() as f32).max(32.0))
+        };
+
+        self.last_centers.clear();
+        for i in 0..self.items.len() {
+            self.last_centers.push(y + i as f32 * slot_h + slot_h * 0.5);
+        }
+
+        let mut hovered_tip: Option<(f32, &str)> = None;
+
+        for (i, item) in self.items.iter().enumerate() {
+            let zoom = self.lens.scales.get(i).copied().unwrap_or(1.0);
+            let s = (cfg.icon_size * 0.80 * zoom)
+                .min(pill.w - 6.0)
+                .min(slot_h * 1.10);
+            let cy_i = y + i as f32 * slot_h + slot_h * 0.5;
+            let nudge = (zoom - 1.0) * 6.0 * if is_left { 1.0 } else { -1.0 };
+            let box_r = RectF::new(cx + nudge - s * 0.5, cy_i - s * 0.5, s, s);
+
+            draw_dock_item_graphic(p, box_r, s, item, theme);
+
+            if item.running || item.active {
+                let dot_h = if item.active { 16.0 } else { 7.0 };
+                let dot_col = if item.active {
+                    theme.accent
+                } else {
+                    theme.subtext
+                };
+                let dot_x = if is_left {
+                    pill.x + 2.5
+                } else {
+                    pill.right() - 5.5
+                };
+                p.fill_rounded_rect(
+                    RectF::new(dot_x, cy_i - dot_h * 0.5, 3.0, dot_h),
+                    1.5,
+                    dot_col,
+                );
+            }
+
+            if let Some((_, hy)) = self.hover_pos
+                && (hy - cy_i).abs() < slot_h * 0.55
+            {
+                hovered_tip = Some((box_r.bottom() + 2.0, item.name.as_str()));
+            }
+
+            self.hits
+                .push(HitRegion::new(box_r, Action::DockLaunchApp(i)));
+        }
+
+        if let Some((tip_y, label)) = hovered_tip {
+            let max_w = (surface_rect.w - 6.0).max(46.0);
+            let tw = (label.chars().count() as f32 * 6.5 + 12.0).clamp(44.0, max_w);
+            let ty = tip_y.clamp(surface_rect.y + 2.0, surface_rect.bottom() - 21.0);
+            let tx = (cx - tw * 0.5).clamp(surface_rect.x + 3.0, surface_rect.right() - tw - 3.0);
+            let tip_r = RectF::new(tx, ty, tw, 19.0);
+            p.fill_rounded_rect(tip_r, 6.0, Rgba(16, 18, 26, 235));
+            p.stroke_rounded_rect(tip_r, 6.0, 1.0, theme.border);
+            p.draw_text(
+                tip_r,
+                label,
+                9.5,
+                FontWeight::SemiBold,
+                Rgba::WHITE,
+                TextAlign::Center,
+            );
+        }
+
+        y += self.items.len() as f32 * slot_h + 6.0;
+
+        if has_tray {
+            p.draw_line(pill.x + 12.0, y, pill.right() - 12.0, y, 1.0, theme.border);
+            y += 8.0;
+
+            let chev_r = RectF::new(cx - 12.0, y, 24.0, 22.0);
+            icons::draw_icon(
+                p,
+                Icon::ChevronUp,
+                RectF::new(cx - 8.0, y + 3.0, 16.0, 16.0),
+                theme.text,
+            );
+            self.hits
+                .push(HitRegion::new(chev_r, Action::DockOpenControls));
+            y += 26.0;
+
+            if cfg.show_mic {
+                let mic_r = RectF::new(cx - 12.0, y, 24.0, 22.0);
+                icons::draw_icon(
+                    p,
+                    if self.mic_muted {
+                        Icon::MicOff
+                    } else {
+                        Icon::Mic
+                    },
+                    RectF::new(cx - 8.0, y + 3.0, 16.0, 16.0),
+                    if self.mic_muted {
+                        theme.danger
+                    } else {
+                        theme.text
+                    },
+                );
+                self.hits.push(HitRegion::new(mic_r, Action::DockToggleMic));
+                y += 28.0;
+            }
+
+            if show_bat && let Some(bat) = self.battery {
+                let bat_r = RectF::new(pill.x + 4.0, y, pill.w - 8.0, 24.0);
+                icons::draw_icon(
+                    p,
+                    Icon::Battery,
+                    RectF::new(pill.x + 7.0, y + 4.0, 15.0, 16.0),
+                    if bat.percent <= 20 && !bat.charging {
+                        theme.danger
+                    } else {
+                        theme.text
+                    },
+                );
+                p.draw_text(
+                    RectF::new(pill.x + 23.0, y + 3.0, pill.w - 26.0, 18.0),
+                    &format!("{}%", bat.percent),
+                    10.0,
+                    FontWeight::SemiBold,
+                    theme.text,
+                    TextAlign::Left,
+                );
+                self.hits
+                    .push(HitRegion::new(bat_r, Action::DockOpenControls));
+                y += 28.0;
+            }
+
+            if cfg.show_clock {
+                let now = Local::now();
+                let time_s = demo_clock
+                    .map(|(t, _)| t.to_string())
+                    .unwrap_or_else(|| now.format("%H:%M").to_string());
+                let date_s = demo_clock
+                    .map(|(_, d)| d.to_string())
+                    .unwrap_or_else(|| now.format("%d.%m").to_string());
+                let clk_r = RectF::new(pill.x + 3.0, y, pill.w - 6.0, 34.0);
+                p.draw_text(
+                    RectF::new(clk_r.x, clk_r.y, clk_r.w, 18.0),
+                    &time_s,
+                    11.5,
+                    FontWeight::Bold,
+                    theme.text,
+                    TextAlign::Center,
+                );
+                p.draw_text(
+                    RectF::new(clk_r.x, clk_r.y + 18.0, clk_r.w, 15.0),
+                    &date_s,
+                    9.5,
+                    FontWeight::Regular,
+                    theme.subtext,
+                    TextAlign::Center,
+                );
+                self.hits.push(HitRegion::new(clk_r, Action::DockClock));
+            }
+        }
+
+        pill
+    }
+
     pub fn launch_item(&self, idx: usize) {
         if let Some(item) = self.items.get(idx)
             && let Some(d_idx) = item.desktop_idx
@@ -608,6 +860,55 @@ impl GlassDock {
         {
             let _ = desktop::launch_app(app);
         }
+    }
+}
+
+fn draw_dock_item_graphic(
+    p: &mut Painter,
+    box_r: RectF,
+    s: f32,
+    item: &DockAppItem,
+    theme: &ThemeColors,
+) {
+    if item.active {
+        p.fill_rounded_rect(box_r.inset(-4.0), 12.0, theme.card_hover);
+    }
+    if let Some((rgba, iw, ih)) = &item.icon_rgba {
+        p.fill_rounded_rect(box_r, s * 0.24, theme.card_bg);
+        p.draw_image_rounded(box_r, s * 0.22, rgba, *iw, *ih);
+    } else {
+        p.fill_rounded_rect(box_r, s * 0.25, item.color);
+        if item.icon == Icon::AppsGrid {
+            let initial = item
+                .name
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            p.draw_text(
+                box_r,
+                &initial,
+                (s * 0.48).max(12.0),
+                FontWeight::Bold,
+                Rgba::WHITE,
+                TextAlign::Center,
+            );
+        } else {
+            icons::draw_icon(p, item.icon, box_r.inset(s * 0.22), Rgba::WHITE);
+        }
+    }
+
+    if item.badge_count > 0 {
+        let badge = RectF::new(box_r.right() - 8.0, box_r.y - 4.0, 16.0, 16.0);
+        p.fill_circle(badge.cx(), badge.cy(), 8.0, Rgba(239, 68, 68, 255));
+        p.draw_text(
+            badge,
+            &item.badge_count.min(99).to_string(),
+            9.5,
+            FontWeight::Bold,
+            Rgba::WHITE,
+            TextAlign::Center,
+        );
     }
 }
 
@@ -662,24 +963,39 @@ fn match_desktop_app<'a>(
     used_indices: &[usize],
 ) -> Option<(usize, &'a DesktopApp)> {
     for alias in aliases {
-        // Pass 1: exact ID or reverse-DNS leaf match
+        // Pass 1: exact ID, reverse-DNS leaf, or StartupWMClass match
         if let Some(found) = apps.iter().enumerate().find(|(idx, a)| {
             !used_indices.contains(idx)
-                && (a.id == *alias || a.id.rsplit('.').next() == Some(*alias))
+                && (a.id == *alias
+                    || a.id.rsplit('.').next() == Some(*alias)
+                    || (!a.startup_wm_class.is_empty()
+                        && a.startup_wm_class.eq_ignore_ascii_case(alias)))
         }) {
             return Some(found);
         }
         // Pass 2: segment or whole-word name match (avoids e.g. "code" matching "codeberg")
         let suffix = format!(".{alias}");
         if let Some(found) = apps.iter().enumerate().find(|(idx, a)| {
-            !used_indices.contains(idx)
-                && (a.id.ends_with(&suffix)
-                    || a.id.split(['.', '-', '_']).any(|seg| seg == *alias)
-                    || a.name.eq_ignore_ascii_case(alias)
-                    || a.name
+            if used_indices.contains(idx) {
+                return false;
+            }
+            let exec_bin = std::path::Path::new(a.exec.split_whitespace().next().unwrap_or(""))
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            a.id.ends_with(&suffix)
+                || a.id.split(['.', '-', '_']).any(|seg| seg == *alias)
+                || (!a.startup_wm_class.is_empty()
+                    && a.startup_wm_class
                         .to_ascii_lowercase()
-                        .split_whitespace()
-                        .any(|w| w == *alias))
+                        .split(['.', '-', '_', ' '])
+                        .any(|seg| seg == *alias))
+                || exec_bin.eq_ignore_ascii_case(alias)
+                || a.name.eq_ignore_ascii_case(alias)
+                || a.name
+                    .to_ascii_lowercase()
+                    .split_whitespace()
+                    .any(|w| w == *alias)
         }) {
             return Some(found);
         }
@@ -719,10 +1035,17 @@ fn app_badge_color(idx: usize, id: &str) -> Rgba {
     let palette = [
         Rgba(168, 85, 247, 255),
         Rgba(20, 178, 170, 255),
-        Rgba(34, 197, 94, 255),
         Rgba(236, 72, 153, 255),
+        Rgba(249, 115, 22, 255),
+        Rgba(59, 130, 246, 255),
+        Rgba(139, 92, 246, 255),
+        Rgba(16, 185, 129, 255),
+        Rgba(239, 68, 68, 255),
     ];
-    palette[idx % palette.len()]
+    let hash = id.bytes().fold(idx as u64 ^ 0xcbf2_9ce4, |h, b| {
+        h.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b)
+    });
+    palette[(hash as usize) % palette.len()]
 }
 
 fn app_badge_icon(id: &str) -> Icon {
@@ -757,6 +1080,7 @@ mod tests {
             exec: "foot".into(),
             icon_name: "foot".into(),
             icon_path: None,
+            startup_wm_class: String::new(),
             terminal: false,
         };
         let mut dock = GlassDock::new();
@@ -770,5 +1094,59 @@ mod tests {
             .collect();
         assert_eq!(foot_matches.len(), 1);
         assert_eq!(dock.items.len(), 1);
+    }
+
+    #[test]
+    fn startup_wm_class_matches_desktop_app_and_running_window() {
+        let code_snap = DesktopApp {
+            id: "code_code".into(),
+            name: "Visual Studio Code".into(),
+            generic_name: "Text Editor".into(),
+            comment: String::new(),
+            exec: "code".into(),
+            icon_name: "vscode".into(),
+            icon_path: None,
+            startup_wm_class: "Code".into(),
+            terminal: false,
+        };
+        let mut dock = GlassDock::new();
+        let cfg = DockCfg {
+            pins: vec!["code".into()],
+            ..Default::default()
+        };
+        dock.sync_pins_and_running(&cfg, &[code_snap], &["Code".into()], Some("Code"));
+
+        assert_eq!(dock.items.len(), 1);
+        assert_eq!(dock.items[0].id, "code_code");
+        assert!(dock.items[0].running);
+        assert!(dock.items[0].active);
+    }
+
+    #[test]
+    fn vertical_left_and_right_dock_geometry() {
+        let mut dock = GlassDock::new();
+        dock.set_demo_items();
+
+        let mut cfg = DockCfg {
+            edge: DockEdge::Right,
+            ..Default::default()
+        };
+        assert!(GlassDock::is_vertical(&cfg));
+
+        let w = dock.surface_width_dip(&cfg);
+        let h = dock.surface_height_dip(&cfg);
+        assert!((74.0..100.0).contains(&w), "unexpected vertical width: {w}");
+        assert!(h > 250.0, "unexpected vertical height: {h}");
+
+        let theme = ThemeColors::preset("midnight");
+        let mut painter = Painter::new(w.ceil() as u32, h.ceil() as u32, 1.0);
+        let pill_r = dock.draw(&mut painter, RectF::new(0.0, 0.0, w, h), &cfg, &theme, None);
+        assert!(dock.last_vertical);
+        assert!(pill_r.right() > w - 10.0);
+        assert!(!dock.hits.is_empty());
+
+        cfg.edge = DockEdge::Left;
+        let pill_l = dock.draw(&mut painter, RectF::new(0.0, 0.0, w, h), &cfg, &theme, None);
+        assert!(pill_l.x < 10.0);
     }
 }

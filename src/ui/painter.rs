@@ -46,17 +46,51 @@ pub struct Painter {
     pub scale: f32,
     font_system: FontSystem,
     swash_cache: SwashCache,
+    sans_family: Option<String>,
+}
+
+fn resolve_default_sans_family(font_system: &FontSystem) -> Option<String> {
+    const PREFERRED_SANS: &[&str] = &[
+        "Ubuntu",
+        "Inter",
+        "Noto Sans",
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Cantarell",
+        "Roboto",
+        "FreeSans",
+    ];
+    for &candidate in PREFERRED_SANS {
+        if let Some(matched) = font_system.db().faces().find_map(|face| {
+            face.families
+                .iter()
+                .find(|(fam, _)| fam.eq_ignore_ascii_case(candidate))
+                .map(|(fam, _)| fam.clone())
+        }) {
+            return Some(matched);
+        }
+    }
+    font_system
+        .db()
+        .faces()
+        .find_map(|face| face.families.first().map(|(fam, _)| fam.clone()))
 }
 
 impl Painter {
     pub fn new(width_px: u32, height_px: u32, scale: f32) -> Self {
         let w = width_px.max(1);
         let h = height_px.max(1);
+        let mut font_system = FontSystem::new();
+        let sans_family = resolve_default_sans_family(&font_system);
+        if let Some(ref family) = sans_family {
+            font_system.db_mut().set_sans_serif_family(family.clone());
+        }
         Self {
             pixmap: Pixmap::new(w, h).expect("create tiny-skia pixmap"),
             scale: scale.max(0.5),
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
+            sans_family,
         }
     }
 
@@ -643,7 +677,12 @@ impl Painter {
             borrowed.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
             borrowed.set_size(Some(w_px), Some(h_px.max(line_h)));
             let attrs = Attrs::new()
-                .family(Family::SansSerif)
+                .family(
+                    self.sans_family
+                        .as_deref()
+                        .map(Family::Name)
+                        .unwrap_or(Family::SansSerif),
+                )
                 .weight(weight.to_cosmic());
             borrowed.set_text(text, &attrs, Shaping::Advanced, Some(cosmic_align));
             borrowed.shape_until_scroll(false);
@@ -685,7 +724,12 @@ impl Painter {
             borrowed.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Height(h_px)));
             borrowed.set_size(Some(w_px), Some(h_px));
             let attrs = Attrs::new()
-                .family(Family::SansSerif)
+                .family(
+                    self.sans_family
+                        .as_deref()
+                        .map(Family::Name)
+                        .unwrap_or(Family::SansSerif),
+                )
                 .weight(weight.to_cosmic());
             borrowed.set_text(text, &attrs, Shaping::Advanced, Some(cosmic_align));
             borrowed.shape_until_scroll(false);
@@ -713,7 +757,12 @@ impl Painter {
             borrowed.set_wrap(Wrap::None);
             borrowed.set_size(None, None);
             let attrs = Attrs::new()
-                .family(Family::SansSerif)
+                .family(
+                    self.sans_family
+                        .as_deref()
+                        .map(Family::Name)
+                        .unwrap_or(Family::SansSerif),
+                )
                 .weight(weight.to_cosmic());
             borrowed.set_text(text, &attrs, Shaping::Advanced, None);
             borrowed.shape_until_scroll(false);

@@ -81,7 +81,7 @@ fn create_dock_slot(
     SurfaceSlot {
         layer,
         pool: SlotPool::new(1024 * 512 * 4, shm).expect("dock shm pool"),
-        width_dip: (spec.width_dip.ceil() as u32).max(120),
+        width_dip: (spec.width_dip.ceil() as u32).max(60),
         height_dip: (spec.height_dip.ceil() as u32).max(40),
         scale: 1,
         configured: false,
@@ -99,13 +99,16 @@ fn configure_dock_layer(layer: &LayerSurface, spec: &DockSurfaceSpec) {
     layer.set_anchor(anchor);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer.set_size(
-        (spec.width_dip.ceil() as u32).max(120),
+        (spec.width_dip.ceil() as u32).max(60),
         (spec.height_dip.ceil() as u32).max(40),
     );
-    if spec.floating && spec.edge == DockEdge::Bottom {
-        layer.set_margin(0, 0, 10, 0);
-    } else if spec.floating && spec.edge == DockEdge::Top {
-        layer.set_margin(10, 0, 0, 0);
+    if spec.floating {
+        match spec.edge {
+            DockEdge::Bottom => layer.set_margin(0, 0, 10, 0),
+            DockEdge::Top => layer.set_margin(10, 0, 0, 0),
+            DockEdge::Left => layer.set_margin(0, 0, 0, 10),
+            DockEdge::Right => layer.set_margin(0, 10, 0, 0),
+        }
     } else {
         layer.set_margin(0, 0, 0, 0);
     }
@@ -312,7 +315,7 @@ impl WaylandState {
                 Some(spec) => {
                     if let Some(dock) = &mut self.dock {
                         configure_dock_layer(&dock.layer, spec);
-                        dock.width_dip = (spec.width_dip.ceil() as u32).max(120);
+                        dock.width_dip = (spec.width_dip.ceil() as u32).max(60);
                         dock.height_dip = (spec.height_dip.ceil() as u32).max(40);
                         dock.last_input_rect = None;
                         dock.layer.commit();
