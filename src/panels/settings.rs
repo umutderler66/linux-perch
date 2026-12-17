@@ -592,7 +592,7 @@ fn draw_dock(
 
 fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
     p.draw_text(
-        RectF::new(inner.x, inner.y, inner.w, 24.0),
+        RectF::new(inner.x, inner.y, inner.w, 22.0),
         &format!("linux-perch v{}", env!("CARGO_PKG_VERSION")),
         16.0,
         FontWeight::Bold,
@@ -600,15 +600,31 @@ fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 28.0, inner.w, 20.0),
+        RectF::new(inner.x, inner.y + 24.0, inner.w, 18.0),
         "Pure-Rust Dynamic Island & Glass Dock for Linux (Wayland + X11)",
-        11.5,
+        11.0,
         FontWeight::Regular,
         theme.subtext,
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 62.0, inner.w, 18.0),
+        RectF::new(inner.x, inner.y + 50.0, inner.w, 16.0),
+        i18n::t(lang, "set.developer"),
+        11.0,
+        FontWeight::SemiBold,
+        theme.accent,
+        TextAlign::Left,
+    );
+    p.draw_text(
+        RectF::new(inner.x, inner.y + 68.0, inner.w, 18.0),
+        "umutderler66  •  github.com/umutderler66/linux-perch",
+        11.5,
+        FontWeight::Medium,
+        theme.text,
+        TextAlign::Left,
+    );
+    p.draw_text(
+        RectF::new(inner.x, inner.y + 96.0, inner.w, 16.0),
         i18n::t(lang, "set.data_dir"),
         11.0,
         FontWeight::SemiBold,
@@ -616,7 +632,7 @@ fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 84.0, inner.w, 20.0),
+        RectF::new(inner.x, inner.y + 114.0, inner.w, 18.0),
         &config::config_path().display().to_string(),
         10.5,
         FontWeight::Regular,
@@ -624,7 +640,7 @@ fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 114.0, inner.w, 20.0),
+        RectF::new(inner.x, inner.y + 144.0, inner.w, 18.0),
         "MIT License • Inspired by Rover1218/PixelPerch",
         10.5,
         FontWeight::Regular,

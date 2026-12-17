@@ -1,5 +1,7 @@
 # Third-Party Notices and Attribution
 
+Developed by **umutderler66** (https://github.com/umutderler66/linux-perch) under the MIT License.
+
 ## PixelPerch (Inspiration)
 
 `linux-perch` is a clean-room Linux-native implementation written from scratch for

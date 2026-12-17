@@ -114,6 +114,8 @@ cargo build --release
 
 ---
 
-## Teşekkür ve Lisans
+## Geliştirici, Teşekkür ve Lisans
 
-[Rover1218/PixelPerch](https://github.com/Rover1218/PixelPerch) (MIT) projesinden esinlenilerek Linux için sıfırdan saf Rust ile geliştirilmiştir. Ayrıntılar için [NOTICE.md](NOTICE.md) ve [LICENSE](LICENSE) (MIT) dosyalarına bakabilirsiniz.
+- **Geliştirici:** [umutderler66](https://github.com/umutderler66)
+- **İlham:** [Rover1218/PixelPerch](https://github.com/Rover1218/PixelPerch) (MIT) projesinden esinlenilerek Linux için sıfırdan saf Rust ile geliştirilmiştir.
+- **Lisans:** MIT — ayrıntılar için [LICENSE](LICENSE) ve [NOTICE.md](NOTICE.md) dosyalarına bakabilirsiniz.

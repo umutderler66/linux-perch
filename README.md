@@ -129,6 +129,8 @@ cargo build --release
 
 ---
 
-## Attribution & License
+## Developer, Attribution & License
 
-Inspired by [Rover1218/PixelPerch](https://github.com/Rover1218/PixelPerch) (MIT). Clean-room implementation for Linux. See [NOTICE.md](NOTICE.md) and [LICENSE](LICENSE) (MIT).
+- **Developer:** [umutderler66](https://github.com/umutderler66)
+- **Inspiration:** [Rover1218/PixelPerch](https://github.com/Rover1218/PixelPerch) (MIT) — clean-room native Linux implementation.
+- **License:** MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

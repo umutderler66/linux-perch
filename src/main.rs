@@ -21,6 +21,7 @@ enum BackendArg {
 #[command(
     name = "linux-perch",
     version,
+    author,
     about = "Lightweight pure-Rust Dynamic Island and Glass Dock for Linux (Wayland & X11)"
 )]
 struct Cli {

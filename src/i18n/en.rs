@@ -164,6 +164,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.hide_sysbar" => "Hide system bar",
         "set.dock_hide" => "Auto-hide dock",
         "set.version" => "Version",
+        "set.developer" => "Developer",
         "set.data_dir" => "Config & data stored locally",
         _ => return None,
     })
