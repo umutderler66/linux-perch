@@ -166,6 +166,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.version" => "Version",
         "set.developer" => "Developer",
         "set.data_dir" => "Config & data stored locally",
+        "set.report_issue" => "Report Issue",
         _ => return None,
     })
 }

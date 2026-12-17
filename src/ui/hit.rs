@@ -131,6 +131,7 @@ pub enum Action {
     SettingsToggleHideSystemBar,
     SettingsSetDockHide(DockHide),
     SettingsToggleSyncedLyrics,
+    SettingsReportIssue,
 
     // Dock
     DockLauncher,

@@ -166,6 +166,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.version" => "Sürüm",
         "set.developer" => "Geliştirici",
         "set.data_dir" => "Ayar ve veriler yerelde saklanır",
+        "set.report_issue" => "Sorun Bildir",
         _ => return None,
     })
 }

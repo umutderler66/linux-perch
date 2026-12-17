@@ -11,6 +11,8 @@ use crate::platform::desktop;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
 
+pub const ISSUES_URL: &str = "https://github.com/umutderler66/linux-perch/issues/new/choose";
+
 #[derive(Clone, Debug)]
 pub struct SettingsSnapshot {
     pub language: String,
@@ -121,7 +123,7 @@ impl Panel for SettingsPanel {
             1 => draw_appearance(p, inner, theme, lang, &self.snap, hits),
             2 => draw_tabs_note(p, inner, theme, &self.snap, hits),
             3 => draw_dock(p, inner, theme, lang, &self.snap, hits),
-            _ => draw_about(p, inner, theme, lang),
+            _ => draw_about(p, inner, theme, lang, hits),
         }
     }
 
@@ -226,6 +228,10 @@ impl Panel for SettingsPanel {
                 ctx.cfg.dock.hide = *hide;
                 self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
+                true
+            }
+            Action::SettingsReportIssue => {
+                desktop::open_target(ISSUES_URL);
                 true
             }
             _ => false,
@@ -590,7 +596,13 @@ fn draw_dock(
     }
 }
 
-fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
+fn draw_about(
+    p: &mut Painter,
+    inner: RectF,
+    theme: &ThemeColors,
+    lang: Lang,
+    hits: &mut Vec<HitRegion>,
+) {
     p.draw_text(
         RectF::new(inner.x, inner.y, inner.w, 22.0),
         &format!("linux-perch v{}", env!("CARGO_PKG_VERSION")),
@@ -608,7 +620,7 @@ fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 50.0, inner.w, 16.0),
+        RectF::new(inner.x, inner.y + 48.0, inner.w, 16.0),
         i18n::t(lang, "set.developer"),
         11.0,
         FontWeight::SemiBold,
@@ -616,7 +628,7 @@ fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 68.0, inner.w, 18.0),
+        RectF::new(inner.x, inner.y + 66.0, inner.w, 18.0),
         "umutderler66  •  github.com/umutderler66/linux-perch",
         11.5,
         FontWeight::Medium,
@@ -624,7 +636,7 @@ fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 96.0, inner.w, 16.0),
+        RectF::new(inner.x, inner.y + 92.0, inner.w, 16.0),
         i18n::t(lang, "set.data_dir"),
         11.0,
         FontWeight::SemiBold,
@@ -632,7 +644,7 @@ fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 114.0, inner.w, 18.0),
+        RectF::new(inner.x, inner.y + 110.0, inner.w, 18.0),
         &config::config_path().display().to_string(),
         10.5,
         FontWeight::Regular,
@@ -640,11 +652,50 @@ fn draw_about(p: &mut Painter, inner: RectF, theme: &ThemeColors, lang: Lang) {
         TextAlign::Left,
     );
     p.draw_text(
-        RectF::new(inner.x, inner.y + 144.0, inner.w, 18.0),
+        RectF::new(inner.x, inner.y + 136.0, inner.w, 18.0),
         "MIT License • Inspired by Rover1218/PixelPerch",
         10.5,
         FontWeight::Regular,
         theme.subtext,
         TextAlign::Left,
     );
+    let report_r = RectF::new(inner.x, inner.y + 162.0, 126.0, 26.0);
+    draw_pill_btn(
+        p,
+        report_r,
+        i18n::t(lang, "set.report_issue"),
+        true,
+        11.0,
+        theme,
+    );
+    hits.push(HitRegion::new(report_r, Action::SettingsReportIssue));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn about_panel_emits_report_issue_hit_inside_bounds() {
+        assert_eq!(
+            ISSUES_URL,
+            "https://github.com/umutderler66/linux-perch/issues/new/choose"
+        );
+        let theme = ThemeColors::preset("midnight");
+        let area = RectF::new(16.0, 42.0, 520.0, 220.0);
+        for lang in [Lang::En, Lang::Tr] {
+            let mut panel = SettingsPanel {
+                section: 4,
+                ..SettingsPanel::default()
+            };
+            let mut p = Painter::new(560, 280, 1.0);
+            let mut hits = Vec::new();
+            panel.draw(&mut p, area, &theme, lang, &mut hits);
+            let hit = hits
+                .iter()
+                .find(|h| h.action == Action::SettingsReportIssue)
+                .expect("expected SettingsReportIssue hit region");
+            assert!(hit.rect.bottom() <= area.bottom());
+        }
+    }
 }
