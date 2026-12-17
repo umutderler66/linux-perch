@@ -65,11 +65,28 @@ Enable `[dock] enabled = true` in `config.toml`, toggle it inside Settings, or l
 ```bash
 git clone https://github.com/umutderler66/linux-perch.git
 cd linux-perch
-./install.sh --dock               # install & enable Glass Dock in shortcuts
-./install.sh --dock --autostart   # also start automatically on desktop login
-./install.sh --dock --systemd     # or install/enable as a systemd --user service
-./install.sh --dock --run         # install and launch immediately in the background
-./install.sh --uninstall          # restore native desktop bar & remove installed files
+./install.sh --dock --run             # install, enable Glass Dock, and launch immediately
+./install.sh --dock --autostart --run # install, autostart on login, and launch immediately
+./install.sh --dock --systemd         # or install/enable as a systemd --user service
+```
+
+### Common Commands & Useful Options
+
+```bash
+# Update from GitHub, rebuild, and restart with Glass Dock
+cd ~/linux-perch && git pull && ./install.sh --dock --run
+
+# Enable automatic startup on login and launch immediately
+./install.sh --dock --autostart --run
+
+# Try Glass Dock without hiding your native Ubuntu/desktop dock/panel
+linux-perch --dock --keep-system-bar
+
+# Manually restore a previously hidden native desktop dock/bar
+linux-perch --restore-system-bar
+
+# Uninstall linux-perch completely and restore the native desktop bar
+./install.sh --uninstall
 ```
 
 ### Manual Cargo Build

@@ -63,14 +63,31 @@
 ```bash
 git clone https://github.com/umutderler66/linux-perch.git
 cd linux-perch
-./install.sh --dock               # otomatik bağımlılık kurulumu, derleme ve Glass Dock kısayolu
-./install.sh --dock --autostart   # girişte otomatik başlatmayı da ekler
-./install.sh --dock --systemd     # systemd --user servisini etkinleştirir
-./install.sh --dock --run         # kurulumdan sonra arka planda başlatır
-./install.sh --uninstall          # yerel alt barı geri yükler ve kurulumu kaldırır
+./install.sh --dock --run             # otomatik bağımlılık kurulumu, derleme, Glass Dock ve hemen başlatma
+./install.sh --dock --autostart --run # açılışta otomatik başlatma + hemen çalıştırma
+./install.sh --dock --systemd         # systemd --user servisi olarak etkinleştirme
 ```
 
-Manuel derleme için:
+### Yararlı Komutlar ve Seçenekler
+
+```bash
+# GitHub'dan güncelleyip yeniden kurma ve hemen başlatma
+cd ~/linux-perch && git pull && ./install.sh --dock --run
+
+# Açılışta otomatik başlatmayı ekleyip hemen çalıştırma
+./install.sh --dock --autostart --run
+
+# Mevcut Ubuntu / masaüstü alt barını gizlemeden deneme
+linux-perch --dock --keep-system-bar
+
+# Gizlenmiş alt barı elle geri açma
+linux-perch --restore-system-bar
+
+# Tamamen kaldırıp eski yerel alt barı geri yükleme
+./install.sh --uninstall
+```
+
+### Manuel Derleme
 
 ```bash
 sudo apt-get update && sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libwayland-dev curl xclip scrot
@@ -78,7 +95,22 @@ cargo build --release
 ./target/release/linux-perch --dock
 ```
 
-Yedeklenmiş yerel alt paneli elle geri yüklemek için `--restore-system-bar`, mevcut alt barı gizlemeden çalıştırmak için `--keep-system-bar` bayraklarını kullanabilirsiniz.
+---
+
+## Komut Satırı Bayrakları
+
+| Bayrak | Açıklama |
+|---|---|
+| `--backend auto\|wayland\|x11\|headless` | Görüntü arka ucunu seçer (`auto` önce Wayland, sonra X11 dener) |
+| `--dock` / `--no-dock` | Bu oturum için Glass Dock'u açar veya kapatır |
+| `--keep-system-bar` / `--hide-system-bar` | Glass Dock etkinken masaüstünün yerel alt barını korur veya zorla gizler |
+| `--restore-system-bar` | Önceden gizlenmiş yerel alt barı geri yükleyip çıkar |
+| `--settings` | Doğrudan Ayarlar sekmesi açık şekilde başlatır |
+| `--check-env` | Masaüstü ortamı, Wayland/X11, MPRIS, pil ve araç tanılama çıktısı verir |
+| `--print-default-config` | Varsayılan `config.toml` içeriğini yazdırır |
+| `--screenshots <DİZİN>` | 12 örnek ekran görüntüsünü headless olarak `<DİZİN>` içine üretir |
+| `--install-autostart` / `--uninstall-autostart` | `~/.config/autostart/linux-perch.desktop` dosyasını yönetir (`--dock` ile birlikte kullanılabilir) |
+| `--smoke-exit-ms <MS>` | Headless/Xvfb duman testleri için belirtilen ms sonunda temiz çıkış yapar |
 
 ---
 
