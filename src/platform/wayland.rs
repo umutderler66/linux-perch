@@ -113,10 +113,7 @@ fn configure_dock_layer(layer: &LayerSurface, spec: &DockSurfaceSpec) {
         layer.set_margin(0, 0, 0, 0);
     }
     if spec.reserve_space {
-        let zone = match spec.edge {
-            DockEdge::Bottom | DockEdge::Top => spec.height_dip.ceil() as i32,
-            DockEdge::Left | DockEdge::Right => spec.width_dip.ceil() as i32,
-        };
+        let zone = spec.exclusive_zone_dip.ceil() as i32;
         layer.set_exclusive_zone(zone);
     } else {
         layer.set_exclusive_zone(0);

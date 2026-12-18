@@ -11,11 +11,17 @@ use chrono::Local;
 use crate::config::{DockCfg, DockEdge, Rgba, ThemeColors};
 use crate::dock::lens::Lens;
 use crate::geometry::RectF;
+use crate::i18n::{self, Lang};
 use crate::platform::dbus::BatteryInfo;
 use crate::platform::desktop::{self, DesktopApp};
-use crate::ui::hit::{Action, HitRegion};
+use crate::ui::hit::{Action, HitRegion, find_hit};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
+
+const CTX_MENU_W: f32 = 208.0;
+const CTX_ROW_H: f32 = 26.0;
+const CTX_PAD: f32 = 6.0;
+const CTX_GAP: f32 = 8.0;
 
 #[derive(Clone, Debug)]
 pub struct DockAppItem {
@@ -27,8 +33,24 @@ pub struct DockAppItem {
     pub wm_class: Option<String>,
     pub running: bool,
     pub active: bool,
+    pub pinned: bool,
+    pub pin_key: Option<String>,
     pub badge_count: u32,
     pub desktop_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DockMenuTarget {
+    App(usize),
+    DockBackground,
+}
+
+#[derive(Clone, Debug)]
+pub struct DockContextMenu {
+    pub target: DockMenuTarget,
+    pub anchor_axis: f32,
+    pub menu_rect: RectF,
+    pub items: Vec<(String, Action, bool)>,
 }
 
 pub struct GlassDock {
@@ -40,6 +62,8 @@ pub struct GlassDock {
     pub battery: Option<BatteryInfo>,
     pub mic_muted: bool,
     pub hits: Vec<HitRegion>,
+    pub context_menu: Option<DockContextMenu>,
+    pub menu_hits: Vec<HitRegion>,
     pub dirty: bool,
     last_centers: Vec<f32>,
     last_vertical: bool,
@@ -62,6 +86,8 @@ impl GlassDock {
             battery: None,
             mic_muted: false,
             hits: Vec::new(),
+            context_menu: None,
+            menu_hits: Vec::new(),
             dirty: true,
             last_centers: Vec::new(),
             last_vertical: false,
@@ -79,6 +105,8 @@ impl GlassDock {
                 wm_class: None,
                 running: true,
                 active: false,
+                pinned: true,
+                pin_key: Some("files".into()),
                 badge_count: 0,
                 desktop_idx: None,
             },
@@ -91,6 +119,8 @@ impl GlassDock {
                 wm_class: None,
                 running: true,
                 active: true,
+                pinned: true,
+                pin_key: Some("firefox".into()),
                 badge_count: 0,
                 desktop_idx: None,
             },
@@ -103,6 +133,8 @@ impl GlassDock {
                 wm_class: None,
                 running: true,
                 active: false,
+                pinned: true,
+                pin_key: Some("thunderbird".into()),
                 badge_count: 3,
                 desktop_idx: None,
             },
@@ -115,6 +147,8 @@ impl GlassDock {
                 wm_class: None,
                 running: true,
                 active: false,
+                pinned: true,
+                pin_key: Some("spotify".into()),
                 badge_count: 0,
                 desktop_idx: None,
             },
@@ -127,6 +161,8 @@ impl GlassDock {
                 wm_class: None,
                 running: false,
                 active: false,
+                pinned: true,
+                pin_key: Some("wallpapers".into()),
                 badge_count: 0,
                 desktop_idx: None,
             },
@@ -139,6 +175,8 @@ impl GlassDock {
                 wm_class: None,
                 running: false,
                 active: false,
+                pinned: true,
+                pin_key: Some("notes".into()),
                 badge_count: 0,
                 desktop_idx: None,
             },
@@ -151,6 +189,8 @@ impl GlassDock {
                 wm_class: None,
                 running: true,
                 active: false,
+                pinned: true,
+                pin_key: Some("terminal".into()),
                 badge_count: 0,
                 desktop_idx: None,
             },
@@ -163,6 +203,8 @@ impl GlassDock {
                 wm_class: None,
                 running: false,
                 active: false,
+                pinned: true,
+                pin_key: Some("steam".into()),
                 badge_count: 0,
                 desktop_idx: None,
             },
@@ -213,8 +255,21 @@ impl GlassDock {
         for (i, pin) in cfg.pins.iter().enumerate() {
             let low = pin.to_ascii_lowercase();
             let builtin = pin_aliases(&low);
-            let custom = [low.as_str()];
-            let aliases: &[&str] = if builtin.is_empty() { &custom } else { builtin };
+            let mut alias_buf: Vec<&str> = Vec::with_capacity(4);
+            let aliases: &[&str] = if !builtin.is_empty() {
+                builtin
+            } else {
+                alias_buf.push(low.as_str());
+                if let Some((head, tail)) = low.split_once('_') {
+                    if tail.len() >= 2 && tail != low {
+                        alias_buf.push(tail);
+                    }
+                    if head.len() >= 2 && head != low && head != tail {
+                        alias_buf.push(head);
+                    }
+                }
+                &alias_buf
+            };
             let matched = match_desktop_app(apps, aliases, &used_desktop_indices);
             let extra_wm = matched
                 .map(|(_, a)| a.startup_wm_class.as_str())
@@ -286,14 +341,16 @@ impl GlassDock {
                 wm_class: matched_cls,
                 running,
                 active,
+                pinned: true,
+                pin_key: Some(pin.clone()),
                 badge_count: 0,
                 desktop_idx,
             });
         }
 
         // If default preset had zero matches at all (e.g. minimal headless test with no .desktop files),
-        // preserve the configured placeholder pins so widths/layout behave deterministically.
-        if is_default_preset && matched_default_count == 0 {
+        // preserve the configured placeholder pins unless the user has customized dock pins.
+        if !cfg.pins_customized && is_default_preset && matched_default_count == 0 {
             for (i, pin) in cfg.pins.iter().enumerate() {
                 let low = pin.to_ascii_lowercase();
                 next.push(DockAppItem {
@@ -305,6 +362,8 @@ impl GlassDock {
                     wm_class: None,
                     running: false,
                     active: false,
+                    pinned: true,
+                    pin_key: Some(pin.clone()),
                     badge_count: 0,
                     desktop_idx: None,
                 });
@@ -354,6 +413,8 @@ impl GlassDock {
                 wm_class: Some(cls.clone()),
                 running: true,
                 active,
+                pinned: false,
+                pin_key: None,
                 badge_count: 0,
                 desktop_idx,
             });
@@ -365,6 +426,8 @@ impl GlassDock {
                 a.id != b.id
                     || a.running != b.running
                     || a.active != b.active
+                    || a.pinned != b.pinned
+                    || a.pin_key != b.pin_key
                     || a.badge_count != b.badge_count
                     || a.wm_class != b.wm_class
             });
@@ -372,6 +435,8 @@ impl GlassDock {
         if changed {
             self.items = next;
             self.lens.resize(self.items.len(), cfg.zoom_scale);
+            self.context_menu = None;
+            self.menu_hits.clear();
             self.dirty = true;
         } else {
             self.lens.resize(self.items.len(), cfg.zoom_scale);
@@ -382,7 +447,142 @@ impl GlassDock {
         matches!(cfg.edge, DockEdge::Left | DockEdge::Right)
     }
 
-    pub fn surface_width_dip(&self, cfg: &DockCfg) -> f32 {
+    pub fn close_context_menu(&mut self) -> bool {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            self.menu_hits.clear();
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn open_context_menu(&mut self, x: f32, y: f32, cfg: &DockCfg, lang: Lang) {
+        let vertical = Self::is_vertical(cfg);
+        let anchor_axis = if vertical { y } else { x };
+        let clicked_app = find_hit(&self.hits, x, y).and_then(|hit| match hit.action {
+            Action::DockLaunchApp(idx) if idx < self.items.len() => Some(idx),
+            _ => None,
+        });
+
+        let (target, items) = if let Some(idx) = clicked_app {
+            let item = &self.items[idx];
+            let mut list: Vec<(String, Action, bool)> = Vec::new();
+            if item.running {
+                if item.active {
+                    list.push((
+                        i18n::t(lang, "dock.ctx.minimize").to_string(),
+                        Action::DockCtxMinimize(idx),
+                        false,
+                    ));
+                } else {
+                    list.push((
+                        i18n::t(lang, "dock.ctx.bring_front").to_string(),
+                        Action::DockCtxActivate(idx),
+                        false,
+                    ));
+                }
+            }
+            if item.desktop_idx.is_some() {
+                let lbl = if item.running {
+                    i18n::t(lang, "dock.ctx.new_window")
+                } else {
+                    i18n::t(lang, "dock.ctx.open")
+                };
+                list.push((lbl.to_string(), Action::DockCtxNewWindow(idx), false));
+            }
+            if item.pinned {
+                list.push((
+                    i18n::t(lang, "dock.ctx.unpin").to_string(),
+                    Action::DockCtxUnpin(idx),
+                    false,
+                ));
+                let pinned_count = self.items.iter().filter(|it| it.pinned).count();
+                if idx > 0 {
+                    let move_lbl = if vertical {
+                        i18n::t(lang, "dock.ctx.move_up")
+                    } else {
+                        i18n::t(lang, "dock.ctx.move_left")
+                    };
+                    list.push((move_lbl.to_string(), Action::DockCtxMovePrev(idx), false));
+                }
+                if idx + 1 < pinned_count {
+                    let move_lbl = if vertical {
+                        i18n::t(lang, "dock.ctx.move_down")
+                    } else {
+                        i18n::t(lang, "dock.ctx.move_right")
+                    };
+                    list.push((move_lbl.to_string(), Action::DockCtxMoveNext(idx), false));
+                }
+            } else if item.desktop_idx.is_some() || item.wm_class.is_some() {
+                list.push((
+                    i18n::t(lang, "dock.ctx.pin").to_string(),
+                    Action::DockCtxPin(idx),
+                    false,
+                ));
+            }
+            if item.running {
+                list.push((
+                    i18n::t(lang, "dock.ctx.close").to_string(),
+                    Action::DockCtxCloseWindow(idx),
+                    true,
+                ));
+            }
+            (DockMenuTarget::App(idx), list)
+        } else {
+            let list = vec![
+                (
+                    i18n::t(lang, "dock.ctx.add_app").to_string(),
+                    Action::DockLauncher,
+                    false,
+                ),
+                (
+                    i18n::t(lang, "dock.ctx.import_pins").to_string(),
+                    Action::DockCtxImportSystemPins,
+                    false,
+                ),
+                (
+                    i18n::t(lang, "dock.ctx.settings").to_string(),
+                    Action::DockCtxOpenSettings,
+                    false,
+                ),
+                (
+                    i18n::t(lang, "dock.ctx.floating").to_string(),
+                    Action::SettingsToggleDockFloating,
+                    false,
+                ),
+                (
+                    i18n::t(lang, "dock.ctx.disable").to_string(),
+                    Action::SettingsToggleDock,
+                    true,
+                ),
+            ];
+            (DockMenuTarget::DockBackground, list)
+        };
+
+        self.hover_pos = None;
+        self.context_menu = Some(DockContextMenu {
+            target,
+            anchor_axis,
+            menu_rect: RectF::default(),
+            items,
+        });
+        self.menu_hits.clear();
+        self.dirty = true;
+    }
+
+    fn context_menu_size(&self) -> Option<(f32, f32)> {
+        self.context_menu
+            .as_ref()
+            .filter(|m| !m.items.is_empty())
+            .map(|m| {
+                let h = m.items.len() as f32 * CTX_ROW_H + CTX_PAD * 2.0;
+                (CTX_MENU_W, h)
+            })
+    }
+
+    pub fn base_surface_width_dip(&self, cfg: &DockCfg) -> f32 {
         if Self::is_vertical(cfg) {
             return (cfg.icon_size + 32.0).max(74.0);
         }
@@ -409,7 +609,7 @@ impl GlassDock {
         (left_cluster + apps_w + right_cluster + 24.0).clamp(320.0, 1280.0)
     }
 
-    pub fn surface_height_dip(&self, cfg: &DockCfg) -> f32 {
+    pub fn base_surface_height_dip(&self, cfg: &DockCfg) -> f32 {
         if Self::is_vertical(cfg) {
             let slot_h = cfg.icon_size + 8.0;
             let top_cluster = 88.0;
@@ -436,13 +636,42 @@ impl GlassDock {
         (cfg.icon_size + 38.0).max(78.0)
     }
 
+    pub fn surface_width_dip(&self, cfg: &DockCfg) -> f32 {
+        let base = self.base_surface_width_dip(cfg);
+        if let Some((mw, _)) = self.context_menu_size() {
+            if Self::is_vertical(cfg) {
+                base + mw + CTX_GAP + 6.0
+            } else {
+                base.max(mw + 24.0)
+            }
+        } else {
+            base
+        }
+    }
+
+    pub fn surface_height_dip(&self, cfg: &DockCfg) -> f32 {
+        let base = self.base_surface_height_dip(cfg);
+        if let Some((_, mh)) = self.context_menu_size() {
+            if Self::is_vertical(cfg) {
+                base.max(mh + 24.0)
+            } else {
+                base + mh + CTX_GAP + 6.0
+            }
+        } else {
+            base
+        }
+    }
+
     pub fn tick(&mut self, dt_secs: f32) -> bool {
         if self.last_centers.is_empty() {
             return false;
         }
-        let hover_axis = self
-            .hover_pos
-            .map(|(x, y)| if self.last_vertical { y } else { x });
+        let hover_axis = if self.context_menu.is_some() {
+            None
+        } else {
+            self.hover_pos
+                .map(|(x, y)| if self.last_vertical { y } else { x })
+        };
         let moved = self.lens.step(hover_axis, &self.last_centers, dt_secs);
         if moved {
             self.dirty = true;
@@ -459,6 +688,7 @@ impl GlassDock {
         demo_clock: Option<(&str, &str)>,
     ) -> RectF {
         self.hits.clear();
+        self.menu_hits.clear();
         self.dirty = false;
         self.last_vertical = Self::is_vertical(cfg);
 
@@ -467,12 +697,14 @@ impl GlassDock {
         }
 
         let pill_h = cfg.icon_size + 18.0;
-        let pill = RectF::new(
-            surface_rect.x + 8.0,
-            surface_rect.bottom() - pill_h - 4.0,
-            surface_rect.w - 16.0,
-            pill_h,
-        );
+        let pill_w = (self.base_surface_width_dip(cfg).min(surface_rect.w) - 16.0).max(200.0);
+        let pill_x = surface_rect.x + (surface_rect.w - pill_w) * 0.5;
+        let pill_y = if cfg.edge == DockEdge::Top {
+            surface_rect.y + 4.0
+        } else {
+            surface_rect.bottom() - pill_h - 4.0
+        };
+        let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
 
         // Ambient shadow + translucent glass dock pill
         p.fill_rounded_rect(
@@ -488,9 +720,10 @@ impl GlassDock {
 
         // Launcher grid button
         let launch_r = RectF::new(x, cy - 16.0, 32.0, 32.0);
-        if self
-            .hover_pos
-            .is_some_and(|(hx, hy)| launch_r.contains(hx, hy))
+        if self.context_menu.is_none()
+            && self
+                .hover_pos
+                .is_some_and(|(hx, hy)| launch_r.contains(hx, hy))
         {
             p.fill_rounded_rect(launch_r, 9.0, theme.card_hover);
         }
@@ -501,9 +734,10 @@ impl GlassDock {
 
         // Search button
         let search_r = RectF::new(x, cy - 16.0, 32.0, 32.0);
-        if self
-            .hover_pos
-            .is_some_and(|(hx, hy)| search_r.contains(hx, hy))
+        if self.context_menu.is_none()
+            && self
+                .hover_pos
+                .is_some_and(|(hx, hy)| search_r.contains(hx, hy))
         {
             p.fill_rounded_rect(search_r, 9.0, theme.card_hover);
         }
@@ -524,7 +758,8 @@ impl GlassDock {
             let zoom = self.lens.scales.get(i).copied().unwrap_or(1.0);
             let s = (cfg.icon_size * 0.84 * zoom).min(pill.h + 8.0);
             let cx = x + i as f32 * slot_w + slot_w * 0.5;
-            let icon_y = cy - s * 0.5 - (zoom - 1.0) * 14.0;
+            let lift = (zoom - 1.0) * 14.0 * if cfg.edge == DockEdge::Top { -1.0 } else { 1.0 };
+            let icon_y = cy - s * 0.5 - lift;
             let box_r = RectF::new(cx - s * 0.5, icon_y, s, s);
 
             draw_dock_item_graphic(p, box_r, s, item, theme);
@@ -536,26 +771,41 @@ impl GlassDock {
                 } else {
                     theme.subtext
                 };
+                let dot_y = if cfg.edge == DockEdge::Top {
+                    pill.y + 2.5
+                } else {
+                    pill.bottom() - 5.5
+                };
                 p.fill_rounded_rect(
-                    RectF::new(cx - dot_w * 0.5, pill.bottom() - 5.5, dot_w, 3.0),
+                    RectF::new(cx - dot_w * 0.5, dot_y, dot_w, 3.0),
                     1.5,
                     dot_col,
                 );
             }
 
-            if let Some((hx, _)) = self.hover_pos
+            if self.context_menu.is_none()
+                && let Some((hx, _)) = self.hover_pos
                 && (hx - cx).abs() < slot_w * 0.55
             {
-                hovered_tip = Some((cx, box_r.y - 4.0, item.name.as_str()));
+                let anchor_y = if cfg.edge == DockEdge::Top {
+                    box_r.bottom() + 4.0
+                } else {
+                    box_r.y - 4.0
+                };
+                hovered_tip = Some((cx, anchor_y, item.name.as_str()));
             }
 
             self.hits
                 .push(HitRegion::new(box_r, Action::DockLaunchApp(i)));
         }
 
-        if let Some((cx, top_y, label)) = hovered_tip {
+        if let Some((cx, anchor_y, label)) = hovered_tip {
             let tw = (label.chars().count() as f32 * 6.8 + 16.0).clamp(52.0, 150.0);
-            let tip_y = (top_y - 20.0).max(surface_rect.y + 1.0);
+            let tip_y = if cfg.edge == DockEdge::Top {
+                anchor_y.min(surface_rect.bottom() - 20.0)
+            } else {
+                (anchor_y - 20.0).max(surface_rect.y + 1.0)
+            };
             let tip_x =
                 (cx - tw * 0.5).clamp(surface_rect.x + 4.0, surface_rect.right() - tw - 4.0);
             let tip_r = RectF::new(tip_x, tip_y, tw, 19.0);
@@ -669,7 +919,11 @@ impl GlassDock {
             }
         }
 
-        pill
+        if let Some(menu_r) = self.draw_context_menu(p, surface_rect, pill, cfg, theme) {
+            pill.union(menu_r)
+        } else {
+            pill
+        }
     }
 
     fn draw_vertical(
@@ -681,18 +935,17 @@ impl GlassDock {
         demo_clock: Option<(&str, &str)>,
     ) -> RectF {
         let is_left = cfg.edge == DockEdge::Left;
-        let pill_w = (surface_rect.w - 14.0).max(58.0);
+        let pill_w = (cfg.icon_size + 18.0).max(58.0);
         let pill_x = if is_left {
             surface_rect.x + 4.0
         } else {
             surface_rect.right() - pill_w - 4.0
         };
-        let pill = RectF::new(
-            pill_x,
-            surface_rect.y + 8.0,
-            pill_w,
-            (surface_rect.h - 16.0).max(200.0),
-        );
+        let pill_h = (self.base_surface_height_dip(cfg) - 16.0)
+            .min(surface_rect.h - 16.0)
+            .max(200.0);
+        let pill_y = surface_rect.y + (surface_rect.h - pill_h) * 0.5;
+        let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
 
         let shadow_dx = if is_left { 2.0 } else { -2.0 };
         p.fill_rounded_rect(
@@ -707,9 +960,10 @@ impl GlassDock {
         let mut y = pill.y + 12.0;
 
         let launch_r = RectF::new(cx - 16.0, y, 32.0, 32.0);
-        if self
-            .hover_pos
-            .is_some_and(|(hx, hy)| launch_r.contains(hx, hy))
+        if self.context_menu.is_none()
+            && self
+                .hover_pos
+                .is_some_and(|(hx, hy)| launch_r.contains(hx, hy))
         {
             p.fill_rounded_rect(launch_r, 9.0, theme.card_hover);
         }
@@ -719,9 +973,10 @@ impl GlassDock {
         y += 38.0;
 
         let search_r = RectF::new(cx - 16.0, y, 32.0, 32.0);
-        if self
-            .hover_pos
-            .is_some_and(|(hx, hy)| search_r.contains(hx, hy))
+        if self.context_menu.is_none()
+            && self
+                .hover_pos
+                .is_some_and(|(hx, hy)| search_r.contains(hx, hy))
         {
             p.fill_rounded_rect(search_r, 9.0, theme.card_hover);
         }
@@ -790,7 +1045,8 @@ impl GlassDock {
                 );
             }
 
-            if let Some((_, hy)) = self.hover_pos
+            if self.context_menu.is_none()
+                && let Some((_, hy)) = self.hover_pos
                 && (hy - cy_i).abs() < slot_h * 0.55
             {
                 hovered_tip = Some((box_r.bottom() + 2.0, item.name.as_str()));
@@ -801,10 +1057,10 @@ impl GlassDock {
         }
 
         if let Some((tip_y, label)) = hovered_tip {
-            let max_w = (surface_rect.w - 6.0).max(46.0);
+            let max_w = (pill.w - 4.0).max(46.0);
             let tw = (label.chars().count() as f32 * 6.5 + 12.0).clamp(44.0, max_w);
-            let ty = tip_y.clamp(surface_rect.y + 2.0, surface_rect.bottom() - 21.0);
-            let tx = (cx - tw * 0.5).clamp(surface_rect.x + 3.0, surface_rect.right() - tw - 3.0);
+            let ty = tip_y.clamp(pill.y + 2.0, pill.bottom() - 21.0);
+            let tx = (cx - tw * 0.5).clamp(pill.x + 2.0, pill.right() - tw - 2.0);
             let tip_r = RectF::new(tx, ty, tw, 19.0);
             p.fill_rounded_rect(tip_r, 6.0, Rgba(16, 18, 26, 235));
             p.stroke_rounded_rect(tip_r, 6.0, 1.0, theme.border);
@@ -909,7 +1165,100 @@ impl GlassDock {
             }
         }
 
-        pill
+        if let Some(menu_r) = self.draw_context_menu(p, surface_rect, pill, cfg, theme) {
+            pill.union(menu_r)
+        } else {
+            pill
+        }
+    }
+
+    fn draw_context_menu(
+        &mut self,
+        p: &mut Painter,
+        surface_rect: RectF,
+        pill: RectF,
+        cfg: &DockCfg,
+        theme: &ThemeColors,
+    ) -> Option<RectF> {
+        let menu = self.context_menu.as_mut()?;
+        if menu.items.is_empty() {
+            return None;
+        }
+        let mw = CTX_MENU_W;
+        let mh = menu.items.len() as f32 * CTX_ROW_H + CTX_PAD * 2.0;
+
+        let (mx, my) = match cfg.edge {
+            DockEdge::Bottom => {
+                let x_max = (surface_rect.right() - mw - 6.0).max(surface_rect.x + 6.0);
+                let mx = (menu.anchor_axis - mw * 0.5).clamp(surface_rect.x + 6.0, x_max);
+                let my = (pill.y - mh - CTX_GAP).max(surface_rect.y + 4.0);
+                (mx, my)
+            }
+            DockEdge::Top => {
+                let x_max = (surface_rect.right() - mw - 6.0).max(surface_rect.x + 6.0);
+                let mx = (menu.anchor_axis - mw * 0.5).clamp(surface_rect.x + 6.0, x_max);
+                let y_max = (surface_rect.bottom() - mh - 4.0).max(surface_rect.y + 4.0);
+                let my = (pill.bottom() + CTX_GAP).min(y_max);
+                (mx, my)
+            }
+            DockEdge::Left => {
+                let x_max = (surface_rect.right() - mw - 4.0).max(surface_rect.x + 4.0);
+                let mx = (pill.right() + CTX_GAP).min(x_max);
+                let y_max = (surface_rect.bottom() - mh - 6.0).max(surface_rect.y + 6.0);
+                let my = (menu.anchor_axis - mh * 0.5).clamp(surface_rect.y + 6.0, y_max);
+                (mx, my)
+            }
+            DockEdge::Right => {
+                let mx = (pill.x - mw - CTX_GAP).max(surface_rect.x + 4.0);
+                let y_max = (surface_rect.bottom() - mh - 6.0).max(surface_rect.y + 6.0);
+                let my = (menu.anchor_axis - mh * 0.5).clamp(surface_rect.y + 6.0, y_max);
+                (mx, my)
+            }
+        };
+
+        let menu_rect = RectF::new(mx, my, mw, mh);
+        menu.menu_rect = menu_rect;
+
+        // Soft drop shadow + dark translucent menu container
+        p.fill_rounded_rect(
+            RectF::new(menu_rect.x, menu_rect.y + 3.0, menu_rect.w, menu_rect.h),
+            12.0,
+            Rgba(0, 0, 0, 96),
+        );
+        p.fill_rounded_rect(menu_rect, 12.0, Rgba(18, 21, 30, 244));
+        p.stroke_rounded_rect(menu_rect, 12.0, 1.0, theme.border);
+
+        for (i, (label, action, danger)) in menu.items.iter().enumerate() {
+            let row_r = RectF::new(
+                menu_rect.x + 4.0,
+                menu_rect.y + CTX_PAD + i as f32 * CTX_ROW_H,
+                menu_rect.w - 8.0,
+                CTX_ROW_H,
+            );
+            let hovered = self
+                .hover_pos
+                .is_some_and(|(hx, hy)| row_r.contains(hx, hy));
+            if hovered {
+                let hover_bg = if *danger {
+                    theme.danger.scale_alpha(0.22)
+                } else {
+                    theme.card_hover
+                };
+                p.fill_rounded_rect(row_r, 7.0, hover_bg);
+            }
+            let text_col = if *danger { theme.danger } else { theme.text };
+            p.draw_text(
+                RectF::new(row_r.x + 10.0, row_r.y, row_r.w - 18.0, row_r.h),
+                label,
+                11.5,
+                FontWeight::Medium,
+                text_col,
+                TextAlign::Left,
+            );
+            self.menu_hits.push(HitRegion::new(row_r, action.clone()));
+        }
+
+        Some(menu_rect)
     }
 
     pub fn launch_item(&self, idx: usize) {
@@ -1014,6 +1363,56 @@ pub fn pin_aliases(low: &str) -> &[&str] {
         "spotify" | "music" => &["spotify", "rhythmbox", "vlc", "amberol", "elisa"],
         _ => &[],
     }
+}
+
+pub fn pin_matches_desktop_app(pin: &str, app: &DesktopApp) -> bool {
+    let low = pin.to_ascii_lowercase();
+    let builtin = pin_aliases(&low);
+    if !builtin.is_empty() {
+        return builtin.iter().any(|a| alias_matches_desktop_app(app, a));
+    }
+    if alias_matches_desktop_app(app, &low) {
+        return true;
+    }
+    if let Some((head, tail)) = low.split_once('_') {
+        if tail.len() >= 2 && tail != low && alias_matches_desktop_app(app, tail) {
+            return true;
+        }
+        if head.len() >= 2 && head != low && head != tail && alias_matches_desktop_app(app, head) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolve_pin_indices(pins: &[String], apps: &[DesktopApp]) -> Vec<Option<usize>> {
+    let mut used = Vec::new();
+    let mut out = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let low = pin.to_ascii_lowercase();
+        let builtin = pin_aliases(&low);
+        let mut alias_buf: Vec<&str> = Vec::with_capacity(4);
+        let aliases: &[&str] = if !builtin.is_empty() {
+            builtin
+        } else {
+            alias_buf.push(low.as_str());
+            if let Some((head, tail)) = low.split_once('_') {
+                if tail.len() >= 2 && tail != low {
+                    alias_buf.push(tail);
+                }
+                if head.len() >= 2 && head != low && head != tail {
+                    alias_buf.push(head);
+                }
+            }
+            &alias_buf
+        };
+        let matched = match_desktop_app(apps, aliases, &used).map(|(idx, _)| idx);
+        if let Some(idx) = matched {
+            used.push(idx);
+        }
+        out.push(matched);
+    }
+    out
 }
 
 fn match_desktop_app<'a>(
@@ -1329,5 +1728,215 @@ mod tests {
         cfg.edge = DockEdge::Left;
         let pill_l = dock.draw(&mut painter, RectF::new(0.0, 0.0, w, h), &cfg, &theme, None);
         assert!(pill_l.x < 10.0);
+    }
+
+    #[test]
+    fn snap_style_pin_matches_desktop_app() {
+        let firefox = DesktopApp {
+            id: "firefox_firefox".into(),
+            name: "Firefox".into(),
+            generic_name: "Web Browser".into(),
+            comment: String::new(),
+            exec: "/snap/bin/firefox %u".into(),
+            icon_name: "firefox".into(),
+            icon_path: None,
+            startup_wm_class: "firefox".into(),
+            terminal: false,
+        };
+        assert!(pin_matches_desktop_app("firefox_firefox", &firefox));
+
+        let firefox_deb = DesktopApp {
+            id: "firefox".into(),
+            ..firefox.clone()
+        };
+        assert!(pin_matches_desktop_app("firefox_firefox", &firefox_deb));
+
+        let mut dock = GlassDock::new();
+        let cfg = DockCfg {
+            pins: vec!["firefox_firefox".into()],
+            pins_customized: true,
+            ..Default::default()
+        };
+        dock.sync_pins_and_running(&cfg, &[firefox], &["firefox".into()], Some("firefox"));
+        assert_eq!(dock.items.len(), 1);
+        assert!(dock.items[0].pinned);
+        assert!(dock.items[0].running);
+        assert!(dock.items[0].active);
+        assert_eq!(dock.items[0].pin_key.as_deref(), Some("firefox_firefox"));
+    }
+
+    #[test]
+    fn dock_context_menu_positions_cleanly_on_all_four_edges_without_stretching_pill() {
+        let theme = ThemeColors::preset("midnight");
+        for edge in [
+            DockEdge::Bottom,
+            DockEdge::Top,
+            DockEdge::Left,
+            DockEdge::Right,
+        ] {
+            let mut dock = GlassDock::new();
+            dock.set_demo_items();
+            let cfg = DockCfg {
+                edge,
+                ..Default::default()
+            };
+            let w0 = dock.surface_width_dip(&cfg);
+            let h0 = dock.surface_height_dip(&cfg);
+            let mut p0 = Painter::new(w0.ceil() as u32, h0.ceil() as u32, 1.0);
+            let pill0 = dock.draw(&mut p0, RectF::new(0.0, 0.0, w0, h0), &cfg, &theme, None);
+
+            let first_icon = dock
+                .hits
+                .iter()
+                .find(|h| matches!(h.action, Action::DockLaunchApp(0)))
+                .expect("first dock icon hit")
+                .rect;
+            dock.open_context_menu(first_icon.cx(), first_icon.cy(), &cfg, Lang::Tr);
+
+            let w1 = dock.surface_width_dip(&cfg);
+            let h1 = dock.surface_height_dip(&cfg);
+            let mut p1 = Painter::new(w1.ceil() as u32, h1.ceil() as u32, 1.0);
+            let _union = dock.draw(&mut p1, RectF::new(0.0, 0.0, w1, h1), &cfg, &theme, None);
+
+            let menu = dock.context_menu.as_ref().expect("context menu open");
+            assert!(menu.menu_rect.x >= 0.0 && menu.menu_rect.right() <= w1);
+            assert!(menu.menu_rect.y >= 0.0 && menu.menu_rect.bottom() <= h1);
+            assert!(!dock.menu_hits.is_empty());
+
+            match edge {
+                DockEdge::Bottom => assert!(menu.menu_rect.bottom() <= h1 - pill0.h - 4.0),
+                DockEdge::Top => assert!(menu.menu_rect.y >= pill0.bottom()),
+                DockEdge::Left => assert!(menu.menu_rect.x >= pill0.right()),
+                DockEdge::Right => assert!(menu.menu_rect.right() <= w1 - pill0.w - 4.0),
+            }
+        }
+    }
+
+    #[test]
+    fn dock_context_menu_items_reflect_pinned_running_and_active_state() {
+        let mut dock = GlassDock::new();
+        let cfg = DockCfg {
+            pins: vec!["firefox".into(), "terminal".into()],
+            pins_customized: true,
+            ..Default::default()
+        };
+        let apps = vec![
+            DesktopApp {
+                id: "firefox".into(),
+                name: "Firefox".into(),
+                generic_name: String::new(),
+                comment: String::new(),
+                exec: "firefox".into(),
+                icon_name: "firefox".into(),
+                icon_path: None,
+                startup_wm_class: "firefox".into(),
+                terminal: false,
+            },
+            DesktopApp {
+                id: "org.gnome.terminal".into(),
+                name: "Terminal".into(),
+                generic_name: String::new(),
+                comment: String::new(),
+                exec: "gnome-terminal".into(),
+                icon_name: "utilities-terminal".into(),
+                icon_path: None,
+                startup_wm_class: "gnome-terminal".into(),
+                terminal: true,
+            },
+        ];
+        dock.sync_pins_and_running(
+            &cfg,
+            &apps,
+            &["firefox".into(), "vlc".into()],
+            Some("firefox"),
+        );
+
+        let theme = ThemeColors::preset("midnight");
+        let w = dock.surface_width_dip(&cfg);
+        let h = dock.surface_height_dip(&cfg);
+        let mut p = Painter::new(w.ceil() as u32, h.ceil() as u32, 1.0);
+        let _ = dock.draw(&mut p, RectF::new(0.0, 0.0, w, h), &cfg, &theme, None);
+
+        // Index 0: pinned + running + active Firefox -> Minimize, New Window, Unpin, Move Right, Close
+        let r0 = dock
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, Action::DockLaunchApp(0)))
+            .unwrap()
+            .rect;
+        dock.open_context_menu(r0.cx(), r0.cy(), &cfg, Lang::En);
+        let actions0: Vec<Action> = dock
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|(_, a, _)| a.clone())
+            .collect();
+        assert!(actions0.contains(&Action::DockCtxMinimize(0)));
+        assert!(actions0.contains(&Action::DockCtxNewWindow(0)));
+        assert!(actions0.contains(&Action::DockCtxUnpin(0)));
+        assert!(actions0.contains(&Action::DockCtxMoveNext(0)));
+        assert!(actions0.contains(&Action::DockCtxCloseWindow(0)));
+
+        // Index 2: unpinned running VLC -> Pin + Close
+        let r2 = dock
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, Action::DockLaunchApp(2)))
+            .unwrap()
+            .rect;
+        dock.open_context_menu(r2.cx(), r2.cy(), &cfg, Lang::En);
+        let actions2: Vec<Action> = dock
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|(_, a, _)| a.clone())
+            .collect();
+        assert!(actions2.contains(&Action::DockCtxPin(2)));
+        assert!(actions2.contains(&Action::DockCtxCloseWindow(2)));
+
+        // Background click -> Add App, Import from system panel, Settings, Floating, Turn off Dock
+        dock.open_context_menu(2.0, 2.0, &cfg, Lang::En);
+        let bg_actions: Vec<Action> = dock
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|(_, a, _)| a.clone())
+            .collect();
+        assert!(bg_actions.contains(&Action::DockLauncher));
+        assert!(bg_actions.contains(&Action::DockCtxImportSystemPins));
+        assert!(bg_actions.contains(&Action::DockCtxOpenSettings));
+        assert!(bg_actions.contains(&Action::SettingsToggleDock));
+    }
+
+    #[test]
+    fn resolve_pin_indices_assigns_unique_app_without_colliding_siblings() {
+        let app = |id: &str, name: &str, exec: &str| DesktopApp {
+            id: id.into(),
+            name: name.into(),
+            generic_name: String::new(),
+            comment: String::new(),
+            exec: exec.into(),
+            icon_name: id.into(),
+            icon_path: None,
+            startup_wm_class: String::new(),
+            terminal: false,
+        };
+        let apps = vec![
+            app("org.codeberg.dnkl.foot", "Foot", "foot"),
+            app("org.codeberg.dnkl.footclient", "Foot Client", "footclient"),
+            app(
+                "org.codeberg.dnkl.foot-server",
+                "Foot Server",
+                "foot --server",
+            ),
+        ];
+        let resolved = resolve_pin_indices(&["foot".into()], &apps);
+        assert_eq!(resolved, vec![Some(0)]);
     }
 }

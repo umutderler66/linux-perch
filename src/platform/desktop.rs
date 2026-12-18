@@ -349,6 +349,216 @@ pub fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn push_unique_pin(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"')
+        .strip_prefix("applications:")
+        .unwrap_or_else(|| raw.trim().trim_matches(|c| c == '\'' || c == '"'));
+    let normalized = trimmed
+        .strip_suffix(".desktop")
+        .or_else(|| trimmed.strip_suffix(".DESKTOP"))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "linux-perch" || out.iter().any(|p| p == &normalized)
+    {
+        return;
+    }
+    out.push(normalized);
+}
+
+/// Parses `gsettings get org.gnome.shell favorite-apps` output (`['a.desktop', 'b.desktop']`).
+pub fn parse_gsettings_string_array(raw: &str) -> Vec<String> {
+    let s = raw.trim();
+    let Some(start) = s.find('[') else {
+        return Vec::new();
+    };
+    let Some(end) = s.rfind(']') else {
+        return Vec::new();
+    };
+    if end <= start + 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in s[start + 1..end].split(',') {
+        push_unique_pin(&mut out, part);
+    }
+    out
+}
+
+/// Parses KDE Plasma `plasma-org.kde.plasma.desktop-appletsrc` `launchers=` entries.
+pub fn parse_plasma_launchers(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("launchers=") else {
+            continue;
+        };
+        for item in rest.split(',') {
+            let tok = item.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(id) = tok.strip_prefix("applications:") {
+                push_unique_pin(&mut out, id);
+            } else if tok == "preferred://filemanager" {
+                push_unique_pin(&mut out, "files");
+            } else if tok == "preferred://browser" {
+                push_unique_pin(&mut out, "firefox");
+            } else if tok == "preferred://terminal" {
+                push_unique_pin(&mut out, "terminal");
+            } else if let Some(path_str) = tok.strip_prefix("file://")
+                && let Some(stem) = Path::new(path_str).file_stem().and_then(|s| s.to_str())
+            {
+                push_unique_pin(&mut out, stem);
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// Parses Cinnamon `grouped-window-list` / `panel-launchers` JSON spice `pinned-apps.value`.
+pub fn parse_cinnamon_pinned_apps(content: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(content) else {
+        return Vec::new();
+    };
+    let arr = val
+        .get("pinned-apps")
+        .and_then(|pa| pa.get("value"))
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            val.get("launcherList")
+                .and_then(|l| l.get("value"))
+                .and_then(|v| v.as_array())
+        });
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(s) = item.as_str() {
+            push_unique_pin(&mut out, s);
+        }
+    }
+    out
+}
+
+fn detect_xfce_panel_pins(cfg_dir: &Path) -> Vec<String> {
+    let panel_dir = cfg_dir.join("xfce4/panel");
+    let Ok(entries) = fs::read_dir(panel_dir) else {
+        return Vec::new();
+    };
+    let mut dirs_sorted: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("launcher-"))
+        })
+        .collect();
+    dirs_sorted.sort();
+    let mut out = Vec::new();
+    for dir in dirs_sorted {
+        let Ok(files) = fs::read_dir(dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let p = file.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            if let Ok(txt) = fs::read_to_string(&p) {
+                if let Some(src_line) = txt
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("X-XFCE-Source="))
+                {
+                    let cleaned = src_line.trim().strip_prefix("file://").unwrap_or(src_line);
+                    if let Some(stem) = Path::new(cleaned).file_stem().and_then(|s| s.to_str()) {
+                        push_unique_pin(&mut out, stem);
+                        continue;
+                    }
+                }
+                if let Some(exec_line) = txt.lines().find_map(|l| l.trim().strip_prefix("Exec="))
+                    && let Some(bin) = exec_line.split_whitespace().next()
+                    && let Some(stem) = Path::new(bin.trim_matches('"'))
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                {
+                    push_unique_pin(&mut out, stem);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Detects pinned apps from the active Linux desktop environment's native panel/dock.
+/// Returns an empty `Vec` if no native favorites can be read.
+pub fn detect_system_panel_pins() -> Vec<String> {
+    let de = detect_desktop_env().to_ascii_lowercase();
+    if (de.contains("gnome") || de.contains("ubuntu"))
+        && command_exists("gsettings")
+        && let Ok(out) = Command::new("gsettings")
+            .args(["get", "org.gnome.shell", "favorite-apps"])
+            .output()
+        && out.status.success()
+    {
+        let parsed = parse_gsettings_string_array(&String::from_utf8_lossy(&out.stdout));
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    if let Some(cfg_dir) = dirs::config_dir() {
+        if de.contains("kde") || de.contains("plasma") {
+            let plasma_cfg = cfg_dir.join("plasma-org.kde.plasma.desktop-appletsrc");
+            if let Ok(content) = fs::read_to_string(plasma_cfg) {
+                let parsed = parse_plasma_launchers(&content);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+
+        if de.contains("cinnamon") {
+            for spice in [
+                "grouped-window-list@cinnamon.org",
+                "panel-launchers@cinnamon.org",
+            ] {
+                let spice_dir = cfg_dir.join("cinnamon/spices").join(spice);
+                if let Ok(entries) = fs::read_dir(spice_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("json")
+                            && let Ok(content) = fs::read_to_string(&p)
+                        {
+                            let parsed = parse_cinnamon_pinned_apps(&content);
+                            if !parsed.is_empty() {
+                                return parsed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if de.contains("xfce") {
+            let parsed = detect_xfce_panel_pins(&cfg_dir);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +586,29 @@ mod tests {
         let parsed = parse_uri_list(&encoded);
         assert_eq!(parsed, vec![f]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_gnome_plasma_and_cinnamon_panel_pins() {
+        assert_eq!(
+            parse_gsettings_string_array(
+                "['org.gnome.Nautilus.desktop', 'firefox_firefox.desktop', 'linux-perch.desktop', 'code.desktop']"
+            ),
+            vec!["org.gnome.nautilus", "firefox_firefox", "code"]
+        );
+        assert_eq!(parse_gsettings_string_array("@as []"), Vec::<String>::new());
+
+        let plasma = "\n[Containments][2][Applets][5][Configuration][General]\nlaunchers=preferred://browser,applications:org.kde.dolphin.desktop,preferred://terminal\n";
+        assert_eq!(
+            parse_plasma_launchers(plasma),
+            vec!["firefox", "org.kde.dolphin", "terminal"]
+        );
+
+        let cinnamon =
+            r#"{"pinned-apps":{"value":["firefox.desktop","nemo.desktop","linux-perch.desktop"]}}"#;
+        assert_eq!(
+            parse_cinnamon_pinned_apps(cinnamon),
+            vec!["firefox", "nemo"]
+        );
     }
 }

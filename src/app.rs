@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Local};
 
 use crate::animation::Spring;
-use crate::config::{self, Config, DockHide, DodgeMode, IdleMode, Rgba, Shape, ThemeColors};
-use crate::dock::GlassDock;
+use crate::config::{
+    self, Config, DockCfg, DockEdge, DockHide, DodgeMode, IdleMode, Rgba, Shape, ThemeColors,
+};
+use crate::dock::{GlassDock, pin_matches_desktop_app};
 use crate::events::{AppEvent, EventSender};
 use crate::geometry::{RectF, SizeClass, corner_radius, island_size_dip, shoulder_dip};
 use crate::i18n::{self, Lang};
@@ -141,7 +143,7 @@ pub struct App {
     dragging_slider: Option<Action>,
     last_island_input_rect: Option<RectF>,
     pub desktop_state: DesktopWindowState,
-    island_hits: Vec<HitRegion>,
+    pub island_hits: Vec<HitRegion>,
     island_painter: Painter,
     dock_painter: Painter,
     pub width_spring: Spring,
@@ -160,10 +162,22 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cfg: Config, tx: EventSender, rx: Receiver<AppEvent>, start_settings: bool) -> Self {
+    pub fn new(
+        mut cfg: Config,
+        tx: EventSender,
+        rx: Receiver<AppEvent>,
+        start_settings: bool,
+    ) -> Self {
         let desktop_apps = desktop::scan_desktop_apps();
+        if !cfg.dock.pins_customized && cfg.dock.pins == DockCfg::default().pins {
+            let detected = desktop::detect_system_panel_pins();
+            if !detected.is_empty() {
+                cfg.dock.pins = detected;
+            }
+        }
         let mut panels = PanelSet::new(&cfg);
         panels.search.set_apps(desktop_apps.clone());
+        panels.search.set_pinned_keys(&cfg.dock.pins);
         panels.settings.sync_from_config(&cfg);
 
         let mut dock = GlassDock::new();
@@ -450,6 +464,7 @@ impl App {
                     let prev_hide = self.cfg.dock.enabled && self.cfg.dock.hide_system_bar;
                     self.cfg = config::load_or_create_config();
                     self.panels.settings.sync_from_config(&self.cfg);
+                    self.panels.search.set_pinned_keys(&self.cfg.dock.pins);
                     self.dock.sync_pins_and_running(
                         &self.cfg.dock,
                         &self.desktop_apps,
@@ -643,6 +658,12 @@ impl App {
                 self.dispatch_panel_action(&action);
                 self.set_open(false);
             }
+            Action::SearchToggleDockPin(idx) => {
+                self.toggle_desktop_app_pin(idx);
+            }
+            Action::SettingsImportSystemPins => {
+                self.import_system_panel_pins();
+            }
             other => {
                 self.dispatch_panel_action(&other);
                 if matches!(
@@ -664,6 +685,241 @@ impl App {
                     self.dock.dirty = true;
                 }
             }
+        }
+    }
+
+    pub fn sync_dock_and_search_pins(&mut self) {
+        self.panels.search.set_pinned_keys(&self.cfg.dock.pins);
+        self.dock.sync_pins_and_running(
+            &self.cfg.dock,
+            &self.desktop_apps,
+            &self.desktop_state.running_classes,
+            self.desktop_state.active_app.as_deref(),
+        );
+        self.dock.dirty = true;
+        self.island_dirty = true;
+    }
+
+    pub fn toggle_desktop_app_pin(&mut self, app_idx: usize) {
+        let apps = if !self.panels.search.apps.is_empty() {
+            &self.panels.search.apps
+        } else {
+            &self.desktop_apps
+        };
+        let Some(app) = apps.get(app_idx).cloned() else {
+            return;
+        };
+        let resolved = crate::dock::resolve_pin_indices(&self.cfg.dock.pins, apps);
+        let was_pinned = resolved.contains(&Some(app_idx))
+            || self
+                .cfg
+                .dock
+                .pins
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&app.id));
+        if was_pinned {
+            let mut idx = 0usize;
+            self.cfg.dock.pins.retain(|p| {
+                let matched_here = resolved.get(idx).copied().flatten() == Some(app_idx)
+                    || p.eq_ignore_ascii_case(&app.id);
+                idx += 1;
+                !matched_here
+            });
+        } else {
+            self.cfg.dock.pins.push(app.id.clone());
+        }
+        self.cfg.dock.pins_customized = true;
+        let _ = config::save_config(&self.cfg);
+        self.sync_dock_and_search_pins();
+    }
+
+    fn pin_dock_item(&mut self, idx: usize) {
+        let Some(item) = self.dock.items.get(idx).cloned() else {
+            return;
+        };
+        let key = if let Some(d_idx) = item.desktop_idx
+            && let Some(app) = self.dock.desktop_apps.get(d_idx)
+        {
+            app.id.clone()
+        } else if let Some(cls) = item.wm_class.as_ref().filter(|s| !s.is_empty()) {
+            cls.to_ascii_lowercase()
+        } else {
+            item.id.clone()
+        };
+        if !key.is_empty()
+            && !self
+                .cfg
+                .dock
+                .pins
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&key))
+        {
+            self.cfg.dock.pins.push(key);
+            self.cfg.dock.pins_customized = true;
+            let _ = config::save_config(&self.cfg);
+            self.sync_dock_and_search_pins();
+        }
+    }
+
+    fn unpin_dock_item(&mut self, idx: usize) {
+        let Some(item) = self.dock.items.get(idx).cloned() else {
+            return;
+        };
+        let desktop_app = item
+            .desktop_idx
+            .and_then(|d| self.dock.desktop_apps.get(d))
+            .cloned();
+        let before = self.cfg.dock.pins.len();
+        self.cfg.dock.pins.retain(|p| {
+            if let Some(pk) = &item.pin_key
+                && p.eq_ignore_ascii_case(pk)
+            {
+                return false;
+            }
+            if let Some(app) = &desktop_app
+                && pin_matches_desktop_app(p, app)
+            {
+                return false;
+            }
+            !p.eq_ignore_ascii_case(&item.id)
+        });
+        if self.cfg.dock.pins.len() != before || !self.cfg.dock.pins_customized {
+            self.cfg.dock.pins_customized = true;
+            let _ = config::save_config(&self.cfg);
+            self.sync_dock_and_search_pins();
+        }
+    }
+
+    fn move_dock_pin(&mut self, idx: usize, delta: isize) {
+        let Some(pin_key) = self.dock.items.get(idx).and_then(|it| it.pin_key.clone()) else {
+            return;
+        };
+        let Some(pos) = self
+            .cfg
+            .dock
+            .pins
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(&pin_key))
+        else {
+            return;
+        };
+        let target_idx = if delta < 0 {
+            self.dock
+                .items
+                .get(idx.saturating_sub(1))
+                .and_then(|it| it.pin_key.as_deref())
+                .and_then(|prev_key| {
+                    self.cfg
+                        .dock
+                        .pins
+                        .iter()
+                        .position(|p| p.eq_ignore_ascii_case(prev_key))
+                })
+        } else {
+            self.dock
+                .items
+                .get(idx + 1)
+                .filter(|it| it.pinned)
+                .and_then(|it| it.pin_key.as_deref())
+                .and_then(|next_key| {
+                    self.cfg
+                        .dock
+                        .pins
+                        .iter()
+                        .position(|p| p.eq_ignore_ascii_case(next_key))
+                })
+        };
+        let other_pos = target_idx.unwrap_or_else(|| {
+            (pos as isize + delta).clamp(0, self.cfg.dock.pins.len() as isize - 1) as usize
+        });
+        if other_pos != pos {
+            self.cfg.dock.pins.swap(pos, other_pos);
+            self.cfg.dock.pins_customized = true;
+            let _ = config::save_config(&self.cfg);
+            self.sync_dock_and_search_pins();
+        }
+    }
+
+    pub fn import_system_panel_pins(&mut self) {
+        let detected = desktop::detect_system_panel_pins();
+        if !detected.is_empty() {
+            self.cfg.dock.pins = detected;
+            self.cfg.dock.pins_customized = false;
+            let _ = config::save_config(&self.cfg);
+            self.sync_dock_and_search_pins();
+        }
+    }
+
+    fn handle_dock_context_action(&mut self, action: Action) {
+        match action {
+            Action::DockCtxActivate(idx) => {
+                if let Some(cls) = self.dock.items.get(idx).and_then(|it| it.wm_class.clone()) {
+                    self.pending_window_action = Some(WindowAction::Activate(cls));
+                    for (i, it) in self.dock.items.iter_mut().enumerate() {
+                        it.active = i == idx;
+                    }
+                    self.dock.dirty = true;
+                }
+            }
+            Action::DockCtxMinimize(idx) => {
+                if let Some(cls) = self.dock.items.get(idx).and_then(|it| it.wm_class.clone()) {
+                    self.pending_window_action = Some(WindowAction::Minimize(cls));
+                    if let Some(it) = self.dock.items.get_mut(idx) {
+                        it.active = false;
+                    }
+                    self.dock.dirty = true;
+                }
+            }
+            Action::DockCtxNewWindow(idx) => {
+                self.dock.launch_item(idx);
+            }
+            Action::DockCtxPin(idx) => {
+                self.pin_dock_item(idx);
+            }
+            Action::DockCtxUnpin(idx) => {
+                self.unpin_dock_item(idx);
+            }
+            Action::DockCtxMovePrev(idx) => {
+                self.move_dock_pin(idx, -1);
+            }
+            Action::DockCtxMoveNext(idx) => {
+                self.move_dock_pin(idx, 1);
+            }
+            Action::DockCtxCloseWindow(idx) => {
+                if let Some(cls) = self.dock.items.get(idx).and_then(|it| it.wm_class.clone()) {
+                    self.pending_window_action = Some(WindowAction::Close(cls));
+                }
+            }
+            Action::DockLauncher => {
+                self.panels.search.open_launcher();
+                self.open_panel_from_dock(PanelId::Search);
+            }
+            Action::DockCtxImportSystemPins => {
+                self.import_system_panel_pins();
+            }
+            Action::DockCtxOpenSettings => {
+                self.panels.settings.section = 3;
+                self.panels.settings.sync_from_config(&self.cfg);
+                self.open_panel_from_dock(PanelId::Settings);
+            }
+            Action::SettingsToggleDockFloating => {
+                self.cfg.dock.floating = !self.cfg.dock.floating;
+                self.panels.settings.sync_from_config(&self.cfg);
+                let _ = config::save_config(&self.cfg);
+                self.dock.dirty = true;
+                self.island_dirty = true;
+            }
+            Action::SettingsToggleDock => {
+                self.cfg.dock.enabled = !self.cfg.dock.enabled;
+                self.panels.settings.sync_from_config(&self.cfg);
+                let _ = config::save_config(&self.cfg);
+                self.tx.send(AppEvent::SyncSystemBar(
+                    self.cfg.dock.enabled && self.cfg.dock.hide_system_bar,
+                ));
+                self.dock.dirty = true;
+                self.island_dirty = true;
+            }
+            _ => {}
         }
     }
 
@@ -1070,6 +1326,7 @@ impl PlatformHost for App {
             },
             PlatformInput::ButtonPress { role, x, y, button } => match role {
                 WindowRole::Island => {
+                    self.dock.close_context_menu();
                     if button == 1 {
                         self.hovered = true;
                         self.hover_enter_at = None;
@@ -1085,6 +1342,19 @@ impl PlatformHost for App {
                     }
                 }
                 WindowRole::Dock => {
+                    if button == 3 {
+                        self.dock
+                            .open_context_menu(x, y, &self.cfg.dock, self.cfg.lang());
+                        return;
+                    }
+                    if button == 1 && self.dock.context_menu.is_some() {
+                        let menu_hit = find_hit(&self.dock.menu_hits, x, y).cloned();
+                        self.dock.close_context_menu();
+                        if let Some(hit) = menu_hit {
+                            self.handle_dock_context_action(hit.action);
+                        }
+                        return;
+                    }
                     if button == 1
                         && let Some(hit) = find_hit(&self.dock.hits, x, y).cloned()
                     {
@@ -1176,6 +1446,9 @@ impl PlatformHost for App {
                 }
             }
             PlatformInput::Key(key) => {
+                if key == Key::Escape && self.dock.close_context_menu() {
+                    return;
+                }
                 if key == Key::Escape
                     && self.open
                     && !self.panels.get(self.active_panel).holds_open()
@@ -1202,6 +1475,9 @@ impl PlatformHost for App {
             PlatformInput::DesktopState(ws) => {
                 let prev_full = self.desktop_state.has_fullscreen;
                 let prev_max = self.desktop_state.has_maximized;
+                if ws.active_app != self.desktop_state.active_app {
+                    self.dock.close_context_menu();
+                }
                 self.dock.sync_pins_and_running(
                     &self.cfg.dock,
                     &self.desktop_apps,
@@ -1347,10 +1623,15 @@ impl PlatformHost for App {
         if !self.cfg.dock.enabled {
             return None;
         }
+        let exclusive_zone_dip = match self.cfg.dock.edge {
+            DockEdge::Bottom | DockEdge::Top => self.dock.base_surface_height_dip(&self.cfg.dock),
+            DockEdge::Left | DockEdge::Right => self.dock.base_surface_width_dip(&self.cfg.dock),
+        };
         Some(DockSurfaceSpec {
             edge: self.cfg.dock.edge,
             width_dip: self.dock.surface_width_dip(&self.cfg.dock),
             height_dip: self.dock.surface_height_dip(&self.cfg.dock),
+            exclusive_zone_dip,
             floating: self.cfg.dock.floating,
             reserve_space: self.cfg.dock.hide == DockHide::Never,
             auto_hide: matches!(self.cfg.dock.hide, DockHide::Auto | DockHide::OnMaximize),
@@ -1367,6 +1648,7 @@ impl PlatformHost for App {
             DockHide::Auto => {
                 self.open
                     || self.dock.hover_pos.is_some()
+                    || self.dock.context_menu.is_some()
                     || self.desktop_state.active_app.is_none()
             }
         }

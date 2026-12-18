@@ -624,10 +624,22 @@ fn draw_dock(
         .into_iter()
         .enumerate()
         {
-            let r = RectF::new(inner.x + i as f32 * 102.0, inner.y + 146.0, 94.0, 24.0);
-            draw_pill_btn(p, r, lbl, snap.dock_hide == hide_m, 10.5, theme);
+            let r = RectF::new(inner.x + i as f32 * 64.0, inner.y + 146.0, 60.0, 24.0);
+            draw_pill_btn(p, r, lbl, snap.dock_hide == hide_m, 10.0, theme);
             hits.push(HitRegion::new(r, Action::SettingsSetDockHide(hide_m)));
         }
+        let import_x = inner.x + 196.0;
+        let import_w = (inner.right() - import_x).max(96.0);
+        let import_r = RectF::new(import_x, inner.y + 146.0, import_w, 24.0);
+        draw_pill_btn(
+            p,
+            import_r,
+            i18n::t(lang, "set.dock_import"),
+            false,
+            10.0,
+            theme,
+        );
+        hits.push(HitRegion::new(import_r, Action::SettingsImportSystemPins));
     }
 }
 

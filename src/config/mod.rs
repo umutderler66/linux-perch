@@ -483,6 +483,8 @@ pub struct DockCfg {
     pub show_battery: bool,
     pub show_mic: bool,
     pub pins: Vec<String>,
+    #[serde(default)]
+    pub pins_customized: bool,
 }
 
 impl Default for DockCfg {
@@ -505,6 +507,7 @@ impl Default for DockCfg {
                 "code".to_string(),
                 "spotify".to_string(),
             ],
+            pins_customized: false,
         }
     }
 }

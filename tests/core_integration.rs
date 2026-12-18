@@ -670,36 +670,49 @@ fn dock_click_minimizes_active_window_and_activates_inactive_window() {
     );
 }
 
+static CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct IntegrationConfigGuard {
+    path: std::path::PathBuf,
+    prev: Option<Vec<u8>>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl IntegrationConfigGuard {
+    fn lock() -> Self {
+        let lock = CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let path = linux_perch::config::config_path();
+        let prev = fs::read(&path).ok();
+        Self {
+            path,
+            prev,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for IntegrationConfigGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(bytes) => {
+                let _ = fs::write(&self.path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
 #[test]
 fn settings_toggle_dock_emits_sync_system_bar_for_enable_and_disable() {
-    use linux_perch::config;
     use linux_perch::panels::PanelCtx;
     use linux_perch::panels::settings::SettingsPanel;
     use linux_perch::ui::hit::Action;
 
-    struct ConfigGuard {
-        path: std::path::PathBuf,
-        prev: Option<Vec<u8>>,
-    }
-    impl Drop for ConfigGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(bytes) => {
-                    let _ = fs::write(&self.path, bytes);
-                }
-                None => {
-                    let _ = fs::remove_file(&self.path);
-                }
-            }
-        }
-    }
-
-    let cfg_path = config::config_path();
-    let _guard = ConfigGuard {
-        prev: fs::read(&cfg_path).ok(),
-        path: cfg_path,
-    };
-
+    let _guard = IntegrationConfigGuard::lock();
     let (tx, rx) = EventSender::channel();
     let mut cfg = Config::default();
     let theme = ThemeColors::preset("midnight");
@@ -719,4 +732,390 @@ fn settings_toggle_dock_emits_sync_system_bar_for_enable_and_disable() {
     assert!(panel.on_action(&Action::SettingsToggleDock, &mut ctx));
     assert!(!ctx.cfg.dock.enabled);
     assert!(matches!(rx.try_recv(), Ok(AppEvent::SyncSystemBar(false))));
+}
+
+fn sample_desktop_app(
+    id: &str,
+    name: &str,
+    exec: &str,
+    wm_class: &str,
+) -> linux_perch::platform::desktop::DesktopApp {
+    linux_perch::platform::desktop::DesktopApp {
+        id: id.into(),
+        name: name.into(),
+        generic_name: String::new(),
+        comment: String::new(),
+        exec: exec.into(),
+        icon_name: id.into(),
+        icon_path: None,
+        startup_wm_class: wm_class.into(),
+        terminal: false,
+    }
+}
+
+#[test]
+fn dock_context_menu_pins_unpins_reorders_closes_and_dismisses() {
+    use linux_perch::panels::Key;
+    use linux_perch::platform::{DesktopWindowState, WindowAction};
+    use linux_perch::ui::hit::Action;
+
+    let _guard = IntegrationConfigGuard::lock();
+    let mut cfg = Config::default();
+    cfg.dock.enabled = true;
+    cfg.dock.pins = vec!["firefox".into(), "terminal".into()];
+    cfg.dock.pins_customized = true;
+
+    let apps = vec![
+        sample_desktop_app("firefox", "Firefox", "firefox", "firefox"),
+        sample_desktop_app(
+            "org.gnome.terminal",
+            "Terminal",
+            "gnome-terminal",
+            "gnome-terminal",
+        ),
+        sample_desktop_app("vlc", "VLC", "vlc", "vlc"),
+    ];
+
+    let (tx, rx) = EventSender::channel();
+    let mut app = App::new(cfg, tx, rx, false);
+    app.desktop_apps = apps.clone();
+    app.panels.search.set_apps(apps);
+    app.sync_dock_and_search_pins();
+
+    app.handle_input(PlatformInput::DesktopState(DesktopWindowState {
+        active_app: Some("firefox".into()),
+        has_fullscreen: false,
+        has_maximized: false,
+        running_classes: vec!["firefox".into(), "vlc".into()],
+    }));
+    let _ = app.render_dock(1.0).expect("dock renders");
+
+    let vlc_idx = app
+        .dock
+        .items
+        .iter()
+        .position(|it| it.wm_class.as_deref() == Some("vlc"))
+        .expect("vlc running on dock");
+    assert!(!app.dock.items[vlc_idx].pinned);
+    let vlc_r = app
+        .dock
+        .hits
+        .iter()
+        .find(|h| h.action == Action::DockLaunchApp(vlc_idx))
+        .expect("vlc hit")
+        .rect;
+
+    // 1. Right-click VLC -> click Pin to Dock
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: vlc_r.cx(),
+        y: vlc_r.cy(),
+        button: 3,
+    });
+    assert!(app.dock.context_menu.is_some());
+    let _ = app.render_dock(1.0);
+    let pin_hit = app
+        .dock
+        .menu_hits
+        .iter()
+        .find(|h| matches!(h.action, Action::DockCtxPin(_)))
+        .expect("Pin option in menu")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: pin_hit.cx(),
+        y: pin_hit.cy(),
+        button: 1,
+    });
+    assert!(app.dock.context_menu.is_none());
+    assert!(app.cfg.dock.pins.iter().any(|p| p == "vlc"));
+    assert_eq!(app.cfg.dock.pins.len(), 3);
+
+    // 2. Right-click pinned VLC -> click Move Left
+    let _ = app.render_dock(1.0);
+    let vlc_idx = app
+        .dock
+        .items
+        .iter()
+        .position(|it| it.pin_key.as_deref() == Some("vlc"))
+        .expect("vlc pinned");
+    let vlc_r = app
+        .dock
+        .hits
+        .iter()
+        .find(|h| h.action == Action::DockLaunchApp(vlc_idx))
+        .unwrap()
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: vlc_r.cx(),
+        y: vlc_r.cy(),
+        button: 3,
+    });
+    let _ = app.render_dock(1.0);
+    let move_prev = app
+        .dock
+        .menu_hits
+        .iter()
+        .find(|h| matches!(h.action, Action::DockCtxMovePrev(_)))
+        .expect("MovePrev option")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: move_prev.cx(),
+        y: move_prev.cy(),
+        button: 1,
+    });
+    assert_eq!(app.cfg.dock.pins, vec!["firefox", "vlc", "terminal"]);
+
+    // 3. Right-click VLC at index 1 -> Move Right
+    let _ = app.render_dock(1.0);
+    let vlc_r = app
+        .dock
+        .hits
+        .iter()
+        .find(|h| h.action == Action::DockLaunchApp(1))
+        .unwrap()
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: vlc_r.cx(),
+        y: vlc_r.cy(),
+        button: 3,
+    });
+    let _ = app.render_dock(1.0);
+    let move_next = app
+        .dock
+        .menu_hits
+        .iter()
+        .find(|h| matches!(h.action, Action::DockCtxMoveNext(_)))
+        .expect("MoveNext option")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: move_next.cx(),
+        y: move_next.cy(),
+        button: 1,
+    });
+    assert_eq!(app.cfg.dock.pins, vec!["firefox", "terminal", "vlc"]);
+
+    // 4. Right-click VLC -> Close Window
+    let _ = app.render_dock(1.0);
+    let vlc_r = app
+        .dock
+        .hits
+        .iter()
+        .find(|h| h.action == Action::DockLaunchApp(2))
+        .unwrap()
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: vlc_r.cx(),
+        y: vlc_r.cy(),
+        button: 3,
+    });
+    let _ = app.render_dock(1.0);
+    let close_hit = app
+        .dock
+        .menu_hits
+        .iter()
+        .find(|h| matches!(h.action, Action::DockCtxCloseWindow(_)))
+        .expect("CloseWindow option")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: close_hit.cx(),
+        y: close_hit.cy(),
+        button: 1,
+    });
+    assert_eq!(
+        app.take_pending_window_action(),
+        Some(WindowAction::Close("vlc".into()))
+    );
+
+    // 5. Right-click VLC -> Unpin from Dock
+    let _ = app.render_dock(1.0);
+    let vlc_r = app
+        .dock
+        .hits
+        .iter()
+        .find(|h| h.action == Action::DockLaunchApp(2))
+        .unwrap()
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: vlc_r.cx(),
+        y: vlc_r.cy(),
+        button: 3,
+    });
+    let _ = app.render_dock(1.0);
+    let unpin_hit = app
+        .dock
+        .menu_hits
+        .iter()
+        .find(|h| matches!(h.action, Action::DockCtxUnpin(_)))
+        .expect("Unpin option")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: unpin_hit.cx(),
+        y: unpin_hit.cy(),
+        button: 1,
+    });
+    assert_eq!(app.cfg.dock.pins, vec!["firefox", "terminal"]);
+
+    // 6. Escape dismisses open context menu
+    let _ = app.render_dock(1.0);
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: 2.0,
+        y: 2.0,
+        button: 3,
+    });
+    assert!(app.dock.context_menu.is_some());
+    app.handle_input(PlatformInput::Key(Key::Escape));
+    assert!(app.dock.context_menu.is_none());
+
+    // 7. Outside left-click dismisses open context menu without activating dock items
+    let _ = app.render_dock(1.0);
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: 2.0,
+        y: 2.0,
+        button: 3,
+    });
+    let _ = app.render_dock(1.0);
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: 1.0,
+        y: 1.0,
+        button: 1,
+    });
+    assert!(app.dock.context_menu.is_none());
+    assert!(app.take_pending_window_action().is_none());
+}
+
+#[test]
+fn launcher_pin_button_toggles_dock_pins_live_and_keeps_island_open() {
+    use linux_perch::ui::hit::Action;
+
+    let _guard = IntegrationConfigGuard::lock();
+    let mut cfg = Config::default();
+    cfg.dock.enabled = true;
+    cfg.dock.pins = vec![];
+    cfg.dock.pins_customized = true;
+
+    let apps = vec![
+        sample_desktop_app("firefox", "Firefox", "firefox", "firefox"),
+        sample_desktop_app(
+            "org.gnome.terminal",
+            "Terminal",
+            "gnome-terminal",
+            "gnome-terminal",
+        ),
+    ];
+    let (tx, rx) = EventSender::channel();
+    let mut app = App::new(cfg, tx, rx, false);
+    app.desktop_apps = apps.clone();
+    app.panels.search.set_apps(apps);
+    app.sync_dock_and_search_pins();
+
+    let _ = app.render_dock(1.0).expect("dock renders");
+    let launch_btn = app
+        .dock
+        .hits
+        .iter()
+        .find(|h| h.action == Action::DockLauncher)
+        .expect("DockLauncher button")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: launch_btn.cx(),
+        y: launch_btn.cy(),
+        button: 1,
+    });
+    assert!(app.open);
+    assert_eq!(app.active_panel, PanelId::Search);
+    assert!(app.panels.search.launcher_mode);
+
+    let _ = app.draw_island_frame(1.0, Some(SizeClass::Expanded), None);
+    let pin_btn = app
+        .island_hits
+        .iter()
+        .find(|h| h.action == Action::SearchToggleDockPin(0))
+        .expect("SearchToggleDockPin hit")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Island,
+        x: pin_btn.cx(),
+        y: pin_btn.cy(),
+        button: 1,
+    });
+    assert!(app.open);
+    assert!(app.cfg.dock.pins.contains(&"firefox".to_string()));
+    assert!(
+        app.dock
+            .items
+            .iter()
+            .any(|it| it.pinned && it.id == "firefox")
+    );
+
+    // Clicking again unpins live while keeping Island open
+    let _ = app.draw_island_frame(1.0, Some(SizeClass::Expanded), None);
+    let pin_btn = app
+        .island_hits
+        .iter()
+        .find(|h| h.action == Action::SearchToggleDockPin(0))
+        .expect("SearchToggleDockPin hit")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Island,
+        x: pin_btn.cx(),
+        y: pin_btn.cy(),
+        button: 1,
+    });
+    assert!(app.open);
+    assert!(!app.cfg.dock.pins.contains(&"firefox".to_string()));
+    assert!(
+        !app.dock
+            .items
+            .iter()
+            .any(|it| it.pinned && it.id == "firefox")
+    );
+}
+
+#[test]
+fn dock_context_menu_opens_dock_settings_section() {
+    use linux_perch::ui::hit::Action;
+
+    let mut cfg = Config::default();
+    cfg.dock.enabled = true;
+    let (tx, rx) = EventSender::channel();
+    let mut app = App::new(cfg, tx, rx, false);
+    let _ = app.render_dock(1.0).expect("dock renders");
+
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: 2.0,
+        y: 2.0,
+        button: 3,
+    });
+    let _ = app.render_dock(1.0);
+    let settings_hit = app
+        .dock
+        .menu_hits
+        .iter()
+        .find(|h| h.action == Action::DockCtxOpenSettings)
+        .expect("DockCtxOpenSettings hit")
+        .rect;
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: settings_hit.cx(),
+        y: settings_hit.cy(),
+        button: 1,
+    });
+    assert!(app.dock.context_menu.is_none());
+    assert!(app.open);
+    assert_eq!(app.active_panel, PanelId::Settings);
+    assert_eq!(app.panels.settings.section, 3);
 }

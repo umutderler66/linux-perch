@@ -40,7 +40,7 @@
 
 `linux-perch` installs and starts with **Glass Dock off by default** so your existing desktop bar stays untouched. Toggle Glass Dock **ON / OFF anytime** directly inside the Island (**Settings → Dock**), set `[dock] enabled = true` in `config.toml`, or launch with `--dock`.
 
-When Glass Dock is enabled, `linux-perch` **automatically hides your native desktop bar(s)** (Ubuntu/GNOME Dock, Dash to Dock, Dash to Panel, optional Hide Top Bar extension, and XFCE/Cinnamon/MATE/KDE panels) and **automatically restores them** the moment you toggle Glass Dock off or exit `linux-perch` (pass `--keep-system-bar` to keep both visible). Click the **Start** grid icon on the dock for the scrollable full Applications launcher, or click an already-active running app icon to minimize it (click again to restore).
+When Glass Dock is enabled, `linux-perch` **automatically hides your native desktop bar(s)** (Ubuntu/GNOME Dock, Dash to Dock, Dash to Panel, optional Hide Top Bar extension, and XFCE/Cinnamon/MATE/KDE panels) and **automatically restores them** the moment you toggle Glass Dock off or exit `linux-perch` (pass `--keep-system-bar` to keep both visible). On first run it **automatically imports pinned apps from your active desktop panel** (or anytime via **Settings → Dock → Import panel pins**). Click the **Start** grid icon on the dock to add/remove apps in the Launcher (`+` / `✓`), left-click an active running app icon to minimize/restore it, or **right-click** any icon or the dock background for quick actions (New Window, Minimize/Bring to Front, Pin/Unpin, Reorder, Close Window, and Dock Settings).
 
 ![Glass Dock](docs/screenshots/dock.png)
 

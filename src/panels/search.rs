@@ -26,6 +26,8 @@ type CachedIcon = (Vec<u8>, u32, u32);
 pub struct SearchPanel {
     pub query: TextField,
     pub apps: Vec<DesktopApp>,
+    pub pinned_keys: Vec<String>,
+    pinned_app_indices: Vec<usize>,
     pub recent: Vec<String>,
     pub filtered_indices: Vec<usize>,
     pub file_hits: Vec<PathBuf>,
@@ -50,6 +52,8 @@ impl SearchPanel {
         Self {
             query: TextField::new(),
             apps: Vec::new(),
+            pinned_keys: Vec::new(),
+            pinned_app_indices: Vec::new(),
             recent,
             filtered_indices: Vec::new(),
             file_hits: Vec::new(),
@@ -64,7 +68,24 @@ impl SearchPanel {
 
     pub fn set_apps(&mut self, apps: Vec<DesktopApp>) {
         self.apps = apps;
+        self.sync_pinned_matches();
         self.update_results();
+    }
+
+    pub fn set_pinned_keys(&mut self, pins: &[String]) {
+        self.pinned_keys = pins.to_vec();
+        self.sync_pinned_matches();
+    }
+
+    fn sync_pinned_matches(&mut self) {
+        self.pinned_app_indices = crate::dock::resolve_pin_indices(&self.pinned_keys, &self.apps)
+            .into_iter()
+            .flatten()
+            .collect();
+    }
+
+    fn is_app_pinned(&self, app_idx: usize) -> bool {
+        self.pinned_app_indices.contains(&app_idx)
     }
 
     /// Opens the full scrollable Applications Launcher view (e.g. from Glass Dock Start button).
@@ -77,6 +98,7 @@ impl SearchPanel {
         if self.apps.is_empty() {
             self.apps = desktop::scan_desktop_apps();
         }
+        self.sync_pinned_matches();
         self.scroll.offset = 0.0;
         self.selected_row = 0;
         self.update_results();
@@ -89,6 +111,7 @@ impl SearchPanel {
         if self.apps.is_empty() {
             self.apps = desktop::scan_desktop_apps();
         }
+        self.sync_pinned_matches();
         self.update_results();
     }
 
@@ -495,10 +518,13 @@ impl Panel for SearchPanel {
                 } else {
                     app.comment.as_str()
                 };
+                let pin_r = RectF::new(row.right() - 26.0, row.y + 4.0, 22.0, 20.0);
+                let text_right = pin_r.x - 6.0;
+                let text_avail = (text_right - (row.x + 34.0)).max(40.0);
                 let name_w = if subtitle.is_empty() {
-                    row.w - 44.0
+                    text_avail
                 } else {
-                    row.w * 0.50
+                    text_avail * 0.54
                 };
                 p.draw_text(
                     RectF::new(row.x + 34.0, row.y + 4.0, name_w, 20.0),
@@ -509,16 +535,45 @@ impl Panel for SearchPanel {
                     TextAlign::Left,
                 );
                 if !subtitle.is_empty() {
-                    p.draw_text(
-                        RectF::new(row.x + row.w * 0.56, row.y + 5.0, row.w * 0.41, 18.0),
-                        subtitle,
-                        11.0,
-                        FontWeight::Regular,
-                        theme.subtext,
-                        TextAlign::Right,
-                    );
+                    let sub_x = row.x + 34.0 + name_w + 6.0;
+                    let sub_w = (text_right - sub_x).max(0.0);
+                    if sub_w > 24.0 {
+                        p.draw_text(
+                            RectF::new(sub_x, row.y + 5.0, sub_w, 18.0),
+                            subtitle,
+                            11.0,
+                            FontWeight::Regular,
+                            theme.subtext,
+                            TextAlign::Right,
+                        );
+                    }
                 }
+                let pinned = self.is_app_pinned(app_idx);
+                p.fill_rounded_rect(
+                    pin_r,
+                    6.0,
+                    if pinned {
+                        theme.accent.scale_alpha(0.28)
+                    } else {
+                        theme.card_hover
+                    },
+                );
+                p.stroke_rounded_rect(
+                    pin_r,
+                    6.0,
+                    1.0,
+                    if pinned { theme.accent } else { theme.border },
+                );
+                p.draw_text(
+                    pin_r,
+                    if pinned { "✓" } else { "+" },
+                    11.5,
+                    FontWeight::Bold,
+                    if pinned { theme.accent } else { theme.text },
+                    TextAlign::Center,
+                );
                 hits.push(HitRegion::new(row, Action::SearchLaunchDesktop(app_idx)));
+                hits.push(HitRegion::new(pin_r, Action::SearchToggleDockPin(app_idx)));
             } else if row_idx < app_count + file_count {
                 let path = &self.file_hits[row_idx - app_count];
                 icons::draw_icon(

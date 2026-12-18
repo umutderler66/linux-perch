@@ -57,6 +57,7 @@ struct X11Atoms {
     active_window: u32,
     client_list: u32,
     supporting_wm_check: u32,
+    wm_close_window: u32,
     net_workarea: u32,
     net_current_desktop: u32,
     resource_manager: u32,
@@ -88,6 +89,7 @@ impl X11Atoms {
         let c_active_window = send(b"_NET_ACTIVE_WINDOW")?;
         let c_client_list = send(b"_NET_CLIENT_LIST")?;
         let c_supporting_wm_check = send(b"_NET_SUPPORTING_WM_CHECK")?;
+        let c_wm_close_window = send(b"_NET_CLOSE_WINDOW")?;
         let c_net_workarea = send(b"_NET_WORKAREA")?;
         let c_net_current_desktop = send(b"_NET_CURRENT_DESKTOP")?;
         let c_wm_window_type_desktop = send(b"_NET_WM_WINDOW_TYPE_DESKTOP")?;
@@ -116,6 +118,7 @@ impl X11Atoms {
             active_window: read(c_active_window)?,
             client_list: read(c_client_list)?,
             supporting_wm_check: read(c_supporting_wm_check)?,
+            wm_close_window: read(c_wm_close_window)?,
             net_workarea: read(c_net_workarea)?,
             net_current_desktop: read(c_net_current_desktop)?,
             resource_manager: AtomEnum::RESOURCE_MANAGER.into(),
@@ -663,6 +666,16 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
                 }
                 WindowAction::Minimize(target_cls) => {
                     minimize_window_by_class(
+                        &conn,
+                        root,
+                        &atoms,
+                        &target_cls,
+                        island_win.win,
+                        dock_win.as_ref().map(|d| d.win),
+                    );
+                }
+                WindowAction::Close(target_cls) => {
+                    close_window_by_class(
                         &conn,
                         root,
                         &atoms,
@@ -2043,6 +2056,51 @@ fn minimize_window_by_class(
     if let Some((_, _, w)) = best {
         // ICCCM 4.1.4 XIconifyWindow wire protocol: WM_CHANGE_STATE with IconicState (3).
         let ev = ClientMessageEvent::new(32, w, atoms.wm_change_state, [3, 0, 0, 0, 0]);
+        let _ = conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+        let _ = conn.flush();
+    }
+}
+
+fn close_window_by_class(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &X11Atoms,
+    target_class: &str,
+    own_island: Window,
+    own_dock: Option<Window>,
+) {
+    let (active_win, metas) =
+        query_desktop_windows_pipelined(conn, root, atoms, own_island, own_dock);
+    let mut best: Option<(bool, bool, u8, Window)> = None;
+    for m in &metas {
+        if !m.is_taskbar {
+            continue;
+        }
+        let score = wm_class_match_score(&m.wm_class_raw, target_class);
+        if score == 0 {
+            continue;
+        }
+        let is_active = Some(m.win) == active_win;
+        let visible = !m.is_hidden;
+        let better = match best {
+            None => true,
+            Some((b_act, b_vis, b_score, _)) => {
+                (is_active, visible, score) > (b_act, b_vis, b_score)
+            }
+        };
+        if better {
+            best = Some((is_active, visible, score, m.win));
+        }
+    }
+
+    if let Some((_, _, _, w)) = best {
+        // EWMH _NET_CLOSE_WINDOW with source indication 2 (pager/dock).
+        let ev = ClientMessageEvent::new(32, w, atoms.wm_close_window, [CURRENT_TIME, 2, 0, 0, 0]);
         let _ = conn.send_event(
             false,
             root,

@@ -87,6 +87,19 @@ impl RectF {
     pub fn cy(self) -> f32 {
         self.y + self.h * 0.5
     }
+
+    pub fn union(self, other: RectF) -> RectF {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        RectF {
+            x,
+            y,
+            w: (right - x).max(0.0),
+            h: (bottom - y).max(0.0),
+        }
+    }
 }
 
 /// Screen edge from which a hanging notch or dock originates.

@@ -24,6 +24,7 @@ pub enum Action {
     // Search
     SearchFocus,
     SearchLaunchDesktop(usize),
+    SearchToggleDockPin(usize),
     SearchLaunchRecent(usize),
     SearchOpenFile(PathBuf),
     SearchWeb(String),
@@ -130,6 +131,7 @@ pub enum Action {
     SettingsToggleDockFloating,
     SettingsToggleHideSystemBar,
     SettingsSetDockHide(DockHide),
+    SettingsImportSystemPins,
     SettingsToggleSyncedLyrics,
     SettingsReportIssue,
 
@@ -140,6 +142,16 @@ pub enum Action {
     DockClock,
     DockOpenControls,
     DockToggleMic,
+    DockCtxActivate(usize),
+    DockCtxMinimize(usize),
+    DockCtxNewWindow(usize),
+    DockCtxPin(usize),
+    DockCtxUnpin(usize),
+    DockCtxMovePrev(usize),
+    DockCtxMoveNext(usize),
+    DockCtxCloseWindow(usize),
+    DockCtxImportSystemPins,
+    DockCtxOpenSettings,
 }
 
 #[derive(Clone, Debug)]

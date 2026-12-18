@@ -209,10 +209,19 @@ fn main() {
 
     let (iw_dip, ih_dip) = app.surface_dims_dip();
     let dock_spec = if app.cfg.dock.enabled {
+        let exclusive_zone_dip = match app.cfg.dock.edge {
+            config::DockEdge::Bottom | config::DockEdge::Top => {
+                app.dock.base_surface_height_dip(&app.cfg.dock)
+            }
+            config::DockEdge::Left | config::DockEdge::Right => {
+                app.dock.base_surface_width_dip(&app.cfg.dock)
+            }
+        };
         Some(DockSurfaceSpec {
             edge: app.cfg.dock.edge,
             width_dip: app.dock.surface_width_dip(&app.cfg.dock),
             height_dip: app.dock.surface_height_dip(&app.cfg.dock),
+            exclusive_zone_dip,
             floating: app.cfg.dock.floating,
             reserve_space: app.cfg.dock.hide == config::DockHide::Never,
             auto_hide: matches!(

@@ -131,6 +131,7 @@ pub struct DockSurfaceSpec {
     pub edge: DockEdge,
     pub width_dip: f32,
     pub height_dip: f32,
+    pub exclusive_zone_dip: f32,
     pub floating: bool,
     pub reserve_space: bool,
     pub auto_hide: bool,
@@ -140,6 +141,7 @@ pub struct DockSurfaceSpec {
 pub enum WindowAction {
     Activate(String),
     Minimize(String),
+    Close(String),
 }
 
 pub trait PlatformHost {
