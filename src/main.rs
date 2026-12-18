@@ -177,8 +177,22 @@ fn main() {
     platform::install_signal_handlers();
 
     // Sync native bar hiding (and recover any leftover state from an earlier unclean exit).
-    let mut sysbar_guard = sysbar::SystemBarGuard::new();
-    sysbar_guard.sync(cfg.dock.enabled && cfg.dock.hide_system_bar && cli.smoke_exit_ms.is_none());
+    // Skip touching real desktop bars during automated `--smoke-exit-ms` runs.
+    struct ShutdownBarRestore {
+        _guard: sysbar::SystemBarGuard,
+    }
+    impl Drop for ShutdownBarRestore {
+        fn drop(&mut self) {
+            let _ = sysbar::restore_system_bar();
+        }
+    }
+    let sysbar_guard = if cli.smoke_exit_ms.is_none() {
+        let mut guard = sysbar::SystemBarGuard::new();
+        guard.sync(cfg.dock.enabled && cfg.dock.hide_system_bar);
+        Some(ShutdownBarRestore { _guard: guard })
+    } else {
+        None
+    };
 
     let (mut tx, rx) = EventSender::channel();
     let mut wake_source = None;

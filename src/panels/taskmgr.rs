@@ -12,6 +12,7 @@ use crate::panels::{Panel, PanelCtx, PanelId};
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
+use crate::ui::scroll::ScrollState;
 
 #[derive(Clone, Debug)]
 pub struct ProcEntry {
@@ -87,6 +88,7 @@ pub struct TaskMgrPanel {
     pub mem_history: Vec<f32>,
     pub procs: Vec<ProcEntry>,
     pub sort_by: SortBy,
+    pub scroll: ScrollState,
 }
 
 impl Default for TaskMgrPanel {
@@ -102,6 +104,7 @@ impl TaskMgrPanel {
             mem_history: vec![read_proc_meminfo_frac().unwrap_or(0.42); 8],
             procs: Vec::new(),
             sort_by: SortBy::Cpu,
+            scroll: ScrollState::default(),
         }
     }
 
@@ -297,15 +300,29 @@ impl Panel for TaskMgrPanel {
         hits.push(HitRegion::new(cpu_sort, Action::TaskMgrSortCpu));
         hits.push(HitRegion::new(mem_sort, Action::TaskMgrSortMem));
 
-        let mut y = sort_y + 24.0;
-        for proc_item in self.procs.iter().take(4) {
-            if y + 27.0 > area.bottom() {
+        let list_top = sort_y + 24.0;
+        let list_area = RectF::new(
+            area.x,
+            list_top,
+            area.w,
+            (area.bottom() - list_top).max(0.0),
+        );
+        let stride = 28.0;
+        let (first, visible) = self
+            .scroll
+            .list_window(self.procs.len(), stride, list_area.h);
+        let has_bar = self.procs.len() > visible;
+        let row_w = if has_bar { area.w - 8.0 } else { area.w };
+
+        let mut y = list_top;
+        for proc_item in self.procs.iter().skip(first).take(visible) {
+            if y + 25.0 > area.bottom() + 1.0 {
                 break;
             }
-            let row = RectF::new(area.x, y, area.w, 25.0);
+            let row = RectF::new(area.x, y, row_w, 25.0);
             p.fill_rounded_rect(row, 7.0, theme.card_bg);
             p.draw_text(
-                RectF::new(row.x + 10.0, row.y + 3.0, row.w - 180.0, 19.0),
+                RectF::new(row.x + 10.0, row.y + 3.0, (row.w - 180.0).max(40.0), 19.0),
                 &proc_item.name,
                 11.5,
                 FontWeight::SemiBold,
@@ -332,25 +349,28 @@ impl Panel for TaskMgrPanel {
             p.fill_rounded_rect(kill_r, 5.0, theme.danger.scale_alpha(0.22));
             icons::draw_icon(p, Icon::Close, kill_r.inset(4.0), theme.danger);
             hits.push(HitRegion::new(kill_r, Action::TaskMgrEndPid(proc_item.pid)));
-            y += 28.0;
+            y += stride;
         }
+        self.scroll.draw_bar(p, list_area, theme.text);
     }
 
     fn on_action(&mut self, action: &Action, _ctx: &mut PanelCtx) -> bool {
         match action {
             Action::TaskMgrSortCpu => {
                 self.sort_by = SortBy::Cpu;
+                self.scroll.reset();
                 self.sort_procs();
                 true
             }
             Action::TaskMgrSortMem => {
                 self.sort_by = SortBy::Memory;
+                self.scroll.reset();
                 self.sort_procs();
                 true
             }
             Action::TaskMgrEndPid(pid) => {
                 let target = *pid;
-                if target > 1 {
+                if target > 1 && target != std::process::id() {
                     std::thread::Builder::new()
                         .name("taskmgr-kill".into())
                         .spawn(move || {
@@ -382,6 +402,10 @@ impl Panel for TaskMgrPanel {
             }
             _ => false,
         }
+    }
+
+    fn on_wheel(&mut self, delta_y: f32) -> bool {
+        self.scroll.scroll_by(delta_y)
     }
 }
 

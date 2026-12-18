@@ -9,11 +9,13 @@ use crate::config::{self, Rgba, ThemeColors};
 use crate::events::{AppEvent, EventSender};
 use crate::geometry::RectF;
 use crate::i18n::{self, Lang};
+use crate::panels::clipboard::{copy_to_system_clipboard, read_system_clipboard_fast};
 use crate::panels::{Key, Panel, PanelCtx, PanelId};
 use crate::storage;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
+use crate::ui::scroll::ScrollState;
 use crate::ui::text_input::TextField;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +33,18 @@ pub struct CalendarEvent {
     pub feed_idx: usize,
 }
 
+enum AgendaEntry {
+    Reminder {
+        idx: usize,
+        time_s: String,
+        title: String,
+    },
+    FeedEvent {
+        time_s: String,
+        title: String,
+    },
+}
+
 pub struct CalendarPanel {
     pub year: i32,
     pub month: u32,
@@ -38,6 +52,8 @@ pub struct CalendarPanel {
     pub input: TextField,
     pub reminders: Vec<ReminderItem>,
     pub feed_events: Vec<CalendarEvent>,
+    pub scroll: ScrollState,
+    synced_feeds: Vec<String>,
     feed_sync_started: bool,
 }
 
@@ -59,6 +75,8 @@ impl CalendarPanel {
             input: TextField::new(),
             reminders,
             feed_events: Vec::new(),
+            scroll: ScrollState::default(),
+            synced_feeds: Vec::new(),
             feed_sync_started: false,
         }
     }
@@ -91,6 +109,9 @@ impl CalendarPanel {
     }
 
     pub fn check_due_reminders(&mut self, tx: &EventSender) {
+        if self.reminders.is_empty() {
+            return;
+        }
         let now_ts = Local::now().timestamp();
         let mut changed = false;
         for r in &mut self.reminders {
@@ -111,6 +132,33 @@ impl CalendarPanel {
         }
     }
 
+    fn spawn_feed_sync(&mut self, feeds: Vec<String>, tx: EventSender) {
+        self.synced_feeds = feeds.clone();
+        self.feed_sync_started = true;
+        if feeds.is_empty() {
+            self.feed_events.clear();
+            return;
+        }
+        std::thread::Builder::new()
+            .name("ics-sync".into())
+            .spawn(move || {
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_global(Some(std::time::Duration::from_secs(6)))
+                    .build()
+                    .into();
+                let mut all_events = Vec::new();
+                for (idx, url) in feeds.into_iter().enumerate() {
+                    if let Ok(mut resp) = agent.get(&url).call()
+                        && let Ok(body) = resp.body_mut().read_to_string()
+                    {
+                        all_events.extend(parse_ics_events(&body, idx));
+                    }
+                }
+                tx.send(AppEvent::CalendarEventsLoaded(all_events));
+            })
+            .ok();
+    }
+
     fn save_reminders(&self) {
         let _ =
             storage::write_json_atomic(&config::data_dir().join("reminders.json"), &self.reminders);
@@ -123,11 +171,16 @@ impl CalendarPanel {
     }
 
     fn add_reminder_from_input(&mut self) -> bool {
-        let now = Local::now().naive_local();
-        let Some((title, dt)) = parse_reminder_text(&self.input.text, now, self.selected_date())
-        else {
+        let raw = self.input.text.trim();
+        if raw.is_empty() {
             return false;
-        };
+        }
+        let now = Local::now().naive_local();
+        let sel = self.selected_date();
+        let (title, dt) = parse_reminder_text(raw, now, sel).unwrap_or_else(|| {
+            let default_time = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+            (raw.to_string(), NaiveDateTime::new(sel, default_time))
+        });
         let ts = dt
             .and_local_timezone(Local)
             .single()
@@ -144,6 +197,7 @@ impl CalendarPanel {
         self.month = dt.month();
         self.selected_day = dt.day();
         self.input.clear();
+        self.scroll.reset();
         self.save_reminders();
         true
     }
@@ -156,33 +210,14 @@ impl Panel for CalendarPanel {
 
     fn on_open(&mut self, ctx: &mut PanelCtx) {
         self.input.focused = true;
-        if !self.feed_sync_started && !ctx.cfg.calendar.ics_feeds.is_empty() {
-            self.feed_sync_started = true;
-            let feeds = ctx.cfg.calendar.ics_feeds.clone();
-            let tx = ctx.tx.clone();
-            std::thread::Builder::new()
-                .name("ics-sync".into())
-                .spawn(move || {
-                    let agent: ureq::Agent = ureq::Agent::config_builder()
-                        .timeout_global(Some(std::time::Duration::from_secs(6)))
-                        .build()
-                        .into();
-                    let mut all_events = Vec::new();
-                    for (idx, url) in feeds.into_iter().enumerate() {
-                        if let Ok(mut resp) = agent.get(&url).call()
-                            && let Ok(body) = resp.body_mut().read_to_string()
-                        {
-                            all_events.extend(parse_ics_events(&body, idx));
-                        }
-                    }
-                    tx.send(AppEvent::CalendarEventsLoaded(all_events));
-                })
-                .ok();
+        if !self.feed_sync_started || self.synced_feeds != ctx.cfg.calendar.ics_feeds {
+            self.spawn_feed_sync(ctx.cfg.calendar.ics_feeds.clone(), ctx.tx.clone());
         }
     }
 
     fn on_close(&mut self, _ctx: &mut PanelCtx) {
         self.input.focused = false;
+        self.input.selected_all = false;
     }
 
     fn draw(
@@ -252,7 +287,8 @@ impl Panel for CalendarPanel {
         let count = days_in_month(self.year, self.month);
         let today = Local::now().date_naive();
         let grid_y = hdr_y + 19.0;
-        let cell_h = 26.0;
+        let rows = (lead + count).div_ceil(7).max(5) as f32;
+        let cell_h = ((cal_r.bottom() - grid_y) / rows).clamp(20.0, 26.0);
 
         for day in 1..=count {
             let slot = lead + day - 1;
@@ -264,6 +300,9 @@ impl Panel for CalendarPanel {
                 cell_w - 4.0,
                 cell_h - 2.0,
             );
+            if cell.bottom() > cal_r.bottom() + 2.0 {
+                continue;
+            }
             let is_selected = day == self.selected_day;
             let is_today =
                 today.year() == self.year && today.month() == self.month && today.day() == day;
@@ -278,7 +317,7 @@ impl Panel for CalendarPanel {
                 theme.text
             };
             p.draw_text(
-                RectF::new(cell.x, cell.y + 1.0, cell.w, cell.h - 4.0),
+                RectF::new(cell.x, cell.y + 1.0, cell.w, (cell.h - 4.0).max(12.0)),
                 &day.to_string(),
                 11.0,
                 if is_selected || is_today {
@@ -292,7 +331,7 @@ impl Panel for CalendarPanel {
             if dot_days.contains(&day) {
                 p.fill_circle(
                     cell.cx(),
-                    cell.bottom() - 3.0,
+                    cell.bottom() - 2.5,
                     1.8,
                     if is_selected {
                         Rgba(18, 18, 24, 255)
@@ -358,9 +397,16 @@ impl Panel for CalendarPanel {
                 TextAlign::Left,
             );
         } else {
+            if self.input.selected_all {
+                p.fill_rounded_rect(
+                    txt_r.inset_xy(0.0, 2.0),
+                    4.0,
+                    theme.accent.scale_alpha(0.26),
+                );
+            }
             p.draw_text(
                 txt_r,
-                &format!("{}|", self.input.text),
+                &self.input.display_with_caret(),
                 11.5,
                 FontWeight::Medium,
                 theme.text,
@@ -369,89 +415,118 @@ impl Panel for CalendarPanel {
         }
         hits.push(HitRegion::new(input_r, Action::CalFocusInput));
 
-        // Agenda list for selected date
+        // Scrollable agenda list for selected date
         let sel = self.selected_date();
-        let mut y = input_r.bottom() + 10.0;
-        let mut shown = 0usize;
+        let list_top = input_r.bottom() + 10.0;
+        let list_area = RectF::new(
+            right_r.x,
+            list_top,
+            right_r.w,
+            (right_r.bottom() - list_top).max(0.0),
+        );
+        let all_day_lbl = if lang == Lang::Tr {
+            "Tüm gün"
+        } else {
+            "All day"
+        };
 
+        let mut agenda = Vec::new();
         for (idx, rem) in self.reminders.iter().enumerate() {
             let Some(dt) = chrono::DateTime::from_timestamp(rem.due_ts, 0) else {
                 continue;
             };
             let local_dt = dt.with_timezone(&Local);
-            if local_dt.date_naive() != sel {
-                continue;
+            if local_dt.date_naive() == sel {
+                agenda.push(AgendaEntry::Reminder {
+                    idx,
+                    time_s: local_dt.format("%H:%M").to_string(),
+                    title: rem.title.clone(),
+                });
             }
-            if y + 28.0 > right_r.bottom() {
-                break;
-            }
-            let row = RectF::new(right_r.x, y, right_r.w, 27.0);
-            p.fill_rounded_rect(row, 8.0, theme.card_bg);
-            p.fill_circle(row.x + 11.0, row.cy(), 3.5, theme.accent);
-            p.draw_text(
-                RectF::new(row.x + 22.0, row.y + 4.0, 42.0, 19.0),
-                &local_dt.format("%H:%M").to_string(),
-                11.0,
-                FontWeight::SemiBold,
-                theme.accent,
-                TextAlign::Left,
-            );
-            p.draw_text(
-                RectF::new(row.x + 66.0, row.y + 4.0, row.w - 94.0, 19.0),
-                &rem.title,
-                11.5,
-                FontWeight::Medium,
-                theme.text,
-                TextAlign::Left,
-            );
-            let del_r = RectF::new(row.right() - 24.0, row.y + 3.0, 20.0, 20.0);
-            icons::draw_icon(p, Icon::Close, del_r.inset(4.0), theme.subtext);
-            hits.push(HitRegion::new(del_r, Action::CalDeleteReminder(idx)));
-            y += 31.0;
-            shown += 1;
         }
-
         for ev in &self.feed_events {
-            if ev.date != sel || y + 28.0 > right_r.bottom() {
-                continue;
+            if ev.date == sel {
+                agenda.push(AgendaEntry::FeedEvent {
+                    time_s: ev
+                        .time
+                        .map(|t| t.format("%H:%M").to_string())
+                        .unwrap_or_else(|| all_day_lbl.into()),
+                    title: ev.title.clone(),
+                });
             }
-            let row = RectF::new(right_r.x, y, right_r.w, 27.0);
-            p.fill_rounded_rect(row, 8.0, theme.card_bg);
-            p.fill_circle(row.x + 11.0, row.cy(), 3.5, theme.success);
-            let time_s = ev
-                .time
-                .map(|t| t.format("%H:%M").to_string())
-                .unwrap_or_else(|| "All day".into());
-            p.draw_text(
-                RectF::new(row.x + 22.0, row.y + 4.0, 44.0, 19.0),
-                &time_s,
-                11.0,
-                FontWeight::SemiBold,
-                theme.success,
-                TextAlign::Left,
-            );
-            p.draw_text(
-                RectF::new(row.x + 68.0, row.y + 4.0, row.w - 76.0, 19.0),
-                &ev.title,
-                11.5,
-                FontWeight::Medium,
-                theme.text,
-                TextAlign::Left,
-            );
-            y += 31.0;
-            shown += 1;
         }
 
-        if shown == 0 {
+        if agenda.is_empty() {
+            self.scroll.set_bounds(0.0, list_area.h);
             p.draw_text(
-                RectF::new(right_r.x, y + 18.0, right_r.w, 22.0),
+                RectF::new(right_r.x, list_top + 18.0, right_r.w, 22.0),
                 i18n::t(lang, "cal.empty"),
                 11.5,
                 FontWeight::Regular,
                 theme.subtext,
                 TextAlign::Center,
             );
+            return;
         }
+
+        let stride = 31.0;
+        let (first_idx, visible) = self.scroll.list_window(agenda.len(), stride, list_area.h);
+        let has_bar = agenda.len() > visible;
+        let row_w = if has_bar { right_r.w - 8.0 } else { right_r.w };
+
+        let mut y = list_top;
+        for entry in agenda.iter().skip(first_idx).take(visible) {
+            if y + 27.0 > right_r.bottom() + 1.0 {
+                break;
+            }
+            let row = RectF::new(right_r.x, y, row_w, 27.0);
+            p.fill_rounded_rect(row, 8.0, theme.card_bg);
+            match entry {
+                AgendaEntry::Reminder { idx, time_s, title } => {
+                    p.fill_circle(row.x + 11.0, row.cy(), 3.5, theme.accent);
+                    p.draw_text(
+                        RectF::new(row.x + 22.0, row.y + 4.0, 42.0, 19.0),
+                        time_s,
+                        11.0,
+                        FontWeight::SemiBold,
+                        theme.accent,
+                        TextAlign::Left,
+                    );
+                    p.draw_text(
+                        RectF::new(row.x + 66.0, row.y + 4.0, (row.w - 94.0).max(40.0), 19.0),
+                        title,
+                        11.5,
+                        FontWeight::Medium,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                    let del_r = RectF::new(row.right() - 24.0, row.y + 3.0, 20.0, 20.0);
+                    icons::draw_icon(p, Icon::Close, del_r.inset(4.0), theme.subtext);
+                    hits.push(HitRegion::new(del_r, Action::CalDeleteReminder(*idx)));
+                }
+                AgendaEntry::FeedEvent { time_s, title } => {
+                    p.fill_circle(row.x + 11.0, row.cy(), 3.5, theme.success);
+                    p.draw_text(
+                        RectF::new(row.x + 22.0, row.y + 4.0, 48.0, 19.0),
+                        time_s,
+                        10.5,
+                        FontWeight::SemiBold,
+                        theme.success,
+                        TextAlign::Left,
+                    );
+                    p.draw_text(
+                        RectF::new(row.x + 72.0, row.y + 4.0, (row.w - 80.0).max(40.0), 19.0),
+                        title,
+                        11.5,
+                        FontWeight::Medium,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                }
+            }
+            y += stride;
+        }
+        self.scroll.draw_bar(p, list_area, theme.text);
     }
 
     fn on_action(&mut self, action: &Action, _ctx: &mut PanelCtx) -> bool {
@@ -464,6 +539,7 @@ impl Panel for CalendarPanel {
                     self.month -= 1;
                 }
                 self.selected_day = self.selected_day.min(days_in_month(self.year, self.month));
+                self.scroll.reset();
                 true
             }
             Action::CalNextMonth => {
@@ -474,10 +550,12 @@ impl Panel for CalendarPanel {
                     self.month += 1;
                 }
                 self.selected_day = self.selected_day.min(days_in_month(self.year, self.month));
+                self.scroll.reset();
                 true
             }
             Action::CalSelectDay(d) => {
                 self.selected_day = *d;
+                self.scroll.reset();
                 true
             }
             Action::CalFocusInput => {
@@ -495,12 +573,18 @@ impl Panel for CalendarPanel {
         }
     }
 
-    fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
-        if let AppEvent::CalendarEventsLoaded(evs) = event {
-            self.feed_events = evs.clone();
-            return true;
+    fn on_event(&mut self, event: &AppEvent, ctx: &mut PanelCtx) -> bool {
+        match event {
+            AppEvent::CalendarEventsLoaded(evs) => {
+                self.feed_events = evs.clone();
+                true
+            }
+            AppEvent::CalendarSynced => {
+                self.spawn_feed_sync(ctx.cfg.calendar.ics_feeds.clone(), ctx.tx.clone());
+                false
+            }
+            _ => false,
         }
-        false
     }
 
     fn on_char(&mut self, ch: char, _ctx: &mut PanelCtx) -> bool {
@@ -535,19 +619,34 @@ impl Panel for CalendarPanel {
                 true
             }
             Key::Paste => {
-                if let Some(clip) = crate::panels::clipboard::read_system_clipboard() {
+                if let Some(clip) = read_system_clipboard_fast() {
                     self.input.insert_str(&clip);
                     return true;
                 }
                 false
             }
-            Key::SelectAll | Key::Escape => {
+            Key::Copy => {
+                if !self.input.text.is_empty() {
+                    copy_to_system_clipboard(&self.input.text);
+                    return true;
+                }
+                false
+            }
+            Key::SelectAll => {
+                self.input.select_all();
+                true
+            }
+            Key::Escape => {
                 self.input.clear();
                 true
             }
             Key::Enter => self.add_reminder_from_input(),
             _ => false,
         }
+    }
+
+    fn on_wheel(&mut self, delta_y: f32) -> bool {
+        self.scroll.scroll_by(delta_y)
     }
 
     fn wants_keyboard(&self) -> bool {

@@ -15,6 +15,7 @@ use crate::storage;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
+use crate::ui::scroll::ScrollState;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ScreenTimeStore {
@@ -25,6 +26,7 @@ struct ScreenTimeStore {
 pub struct ScreenTimePanel {
     store: ScreenTimeStore,
     pub show_week: bool,
+    pub scroll: ScrollState,
     dirty: bool,
     last_flush: Instant,
 }
@@ -42,6 +44,7 @@ impl ScreenTimePanel {
         Self {
             store,
             show_week: false,
+            scroll: ScrollState::default(),
             dirty: false,
             last_flush: Instant::now(),
         }
@@ -106,10 +109,6 @@ impl Panel for ScreenTimePanel {
         PanelId::ScreenTime
     }
 
-    fn on_open(&mut self, _ctx: &mut PanelCtx) {
-        self.flush_if_due(true);
-    }
-
     fn draw(
         &mut self,
         p: &mut Painter,
@@ -165,7 +164,7 @@ impl Panel for ScreenTimePanel {
         hits.push(HitRegion::new(today_r, Action::ScreenTimeToday));
         hits.push(HitRegion::new(week_r, Action::ScreenTimeWeek));
 
-        let clr_r = RectF::new(area.right() - 108.0, area.y, 108.0, 24.0);
+        let clr_r = RectF::new(area.right() - 116.0, area.y, 116.0, 24.0);
         p.fill_rounded_rect(clr_r, 8.0, theme.card_bg);
         p.draw_text(
             clr_r,
@@ -179,16 +178,26 @@ impl Panel for ScreenTimePanel {
 
         let list = self.totals();
         let total_secs: u64 = list.iter().map(|(_, s)| *s).sum();
+        let total_lbl = if lang == Lang::Tr { "Toplam" } else { "Total" };
         p.draw_text(
             RectF::new(area.x, area.y + 34.0, area.w, 22.0),
-            &format!("Total: {}", format_hm(total_secs)),
+            &format!("{total_lbl}: {}", format_hm(total_secs)),
             14.0,
             FontWeight::Bold,
             theme.text,
             TextAlign::Left,
         );
 
+        let list_top = area.y + 62.0;
+        let list_area = RectF::new(
+            area.x,
+            list_top,
+            area.w,
+            (area.bottom() - list_top).max(0.0),
+        );
+
         if list.is_empty() {
+            self.scroll.set_bounds(0.0, list_area.h);
             icons::draw_icon(
                 p,
                 Icon::ScreenTime,
@@ -207,46 +216,55 @@ impl Panel for ScreenTimePanel {
         }
 
         let max_secs = list[0].1.max(1) as f32;
-        let mut y = area.y + 62.0;
-        for (app, secs) in list.into_iter().take(5) {
-            if y + 26.0 > area.bottom() {
+        let stride = 28.0;
+        let (first, visible) = self.scroll.list_window(list.len(), stride, list_area.h);
+        let has_bar = list.len() > visible;
+        let row_w = if has_bar { area.w - 8.0 } else { area.w };
+
+        let mut y = list_top;
+        for (app, secs) in list.iter().skip(first).take(visible) {
+            if y + 24.0 > area.bottom() + 1.0 {
                 break;
             }
-            let row = RectF::new(area.x, y, area.w, 24.0);
+            let row = RectF::new(area.x, y, row_w, 24.0);
             p.draw_text(
                 RectF::new(row.x, row.y + 2.0, 120.0, 18.0),
-                &app,
+                app,
                 11.5,
                 FontWeight::SemiBold,
                 theme.text,
                 TextAlign::Left,
             );
-            let bar = RectF::new(row.x + 128.0, row.y + 7.0, row.w - 204.0, 8.0);
-            p.draw_progress_bar(bar, secs as f32 / max_secs, theme.accent, theme.card_bg);
+            let bar = RectF::new(row.x + 128.0, row.y + 7.0, (row.w - 204.0).max(40.0), 8.0);
+            p.draw_progress_bar(bar, *secs as f32 / max_secs, theme.accent, theme.card_bg);
             p.draw_text(
                 RectF::new(row.right() - 70.0, row.y + 2.0, 70.0, 18.0),
-                &format_hm(secs),
+                &format_hm(*secs),
                 11.0,
                 FontWeight::Medium,
                 theme.subtext,
                 TextAlign::Right,
             );
-            y += 28.0;
+            y += stride;
         }
+        self.scroll.draw_bar(p, list_area, theme.text);
     }
 
     fn on_action(&mut self, action: &Action, _ctx: &mut PanelCtx) -> bool {
         match action {
             Action::ScreenTimeToday => {
                 self.show_week = false;
+                self.scroll.reset();
                 true
             }
             Action::ScreenTimeWeek => {
                 self.show_week = true;
+                self.scroll.reset();
                 true
             }
             Action::ScreenTimeClear => {
                 self.store.days.clear();
+                self.scroll.reset();
                 self.dirty = false;
                 let _ = storage::write_json_atomic(
                     &config::data_dir().join("screentime.json"),
@@ -264,6 +282,10 @@ impl Panel for ScreenTimePanel {
             return true;
         }
         false
+    }
+
+    fn on_wheel(&mut self, delta_y: f32) -> bool {
+        self.scroll.scroll_by(delta_y)
     }
 }
 

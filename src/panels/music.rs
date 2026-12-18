@@ -1,7 +1,9 @@
 //! Music tab: MPRIS2 playback, wavy seek bar, cover art, and LRCLIB synced lyrics (all off UI thread).
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::config::{Rgba, ThemeColors};
 use crate::events::{AppEvent, EventSender};
@@ -23,11 +25,14 @@ pub struct MusicPanel {
     lyrics_key: String,
     lyrics_requested: HashSet<String>,
     lyrics_loading: bool,
+    synced_lyrics_enabled: bool,
     wave_phase: f32,
     seek_track: RectF,
     vol_track: RectF,
-    last_seek_cmd: Instant,
-    last_vol_cmd: Instant,
+    pending_seek: Arc<Mutex<Option<(String, i64)>>>,
+    seek_worker_running: Arc<AtomicBool>,
+    pending_vol: Arc<Mutex<Option<(String, f64)>>>,
+    vol_worker_running: Arc<AtomicBool>,
 }
 
 impl Default for MusicPanel {
@@ -38,7 +43,6 @@ impl Default for MusicPanel {
 
 impl MusicPanel {
     pub fn new() -> Self {
-        let past = Instant::now() - Duration::from_secs(10);
         Self {
             state: MprisState::default(),
             art_rgba: None,
@@ -48,11 +52,14 @@ impl MusicPanel {
             lyrics_key: String::new(),
             lyrics_requested: HashSet::new(),
             lyrics_loading: false,
+            synced_lyrics_enabled: true,
             wave_phase: 0.0,
             seek_track: RectF::default(),
             vol_track: RectF::default(),
-            last_seek_cmd: past,
-            last_vol_cmd: past,
+            pending_seek: Arc::new(Mutex::new(None)),
+            seek_worker_running: Arc::new(AtomicBool::new(false)),
+            pending_vol: Arc::new(Mutex::new(None)),
+            vol_worker_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -72,6 +79,7 @@ impl MusicPanel {
         let (art, w, h) = generate_sunset_cover(128);
         self.art_rgba = Some((art, w, h));
         self.art_accent = Some(Rgba(244, 154, 118, 255));
+        self.synced_lyrics_enabled = true;
         self.lyrics = parse_lrc(
             "[01:18.00] Shadows stretch across the quiet bay\n[01:22.00] And the lights come on below\n[01:27.00] One by one by one",
         );
@@ -87,6 +95,7 @@ impl MusicPanel {
     ) {
         let changed_track = next.title != self.state.title || next.artist != self.state.artist;
         self.state = next;
+        self.synced_lyrics_enabled = synced_lyrics;
 
         if self.state.art_url.is_empty() {
             if !self.art_loaded_url.is_empty() {
@@ -101,24 +110,16 @@ impl MusicPanel {
             self.art_rgba = Some((rgba, w, h));
             self.art_accent = Some(accent);
         } else if self.state.art_url != self.art_loaded_url {
+            // Background poller already attempted art fetch for this URL; clear stale cover without overwriting fresher state.
             self.art_loaded_url = self.state.art_url.clone();
-            let url = self.art_loaded_url.clone();
-            let tx_art = tx.clone();
-            let state_snap = self.state.clone();
-            std::thread::Builder::new()
-                .name("mpris-art".into())
-                .spawn(move || {
-                    if let Some((rgba, w, h, accent)) = load_art_from_url(&url) {
-                        tx_art.send(AppEvent::MprisLoaded {
-                            state: state_snap,
-                            art: Some((url, rgba, w, h, accent)),
-                        });
-                    }
-                })
-                .ok();
+            self.art_rgba = None;
+            self.art_accent = None;
         }
 
-        if synced_lyrics && !self.state.title.is_empty() {
+        if !synced_lyrics {
+            self.lyrics.clear();
+            self.lyrics_loading = false;
+        } else if !self.state.title.is_empty() {
             let key = format!("{} - {}", self.state.title, self.state.artist);
             if changed_track || key != self.lyrics_key {
                 self.lyrics_key = key.clone();
@@ -155,16 +156,120 @@ impl MusicPanel {
             .ok();
     }
 
+    fn spawn_action_and_poll(&self, bus: String, method: &'static str, tx: EventSender) {
+        let cached_url = self.art_loaded_url.clone();
+        std::thread::Builder::new()
+            .name("mpris-cmd".into())
+            .spawn(move || {
+                dbus::mpris_call(&bus, method);
+                std::thread::sleep(Duration::from_millis(160));
+                let mut conn = None;
+                let state = dbus::read_mpris_state_with_conn(&mut conn);
+                let art = if !state.art_url.is_empty() && state.art_url != cached_url {
+                    load_art_from_url(&state.art_url)
+                        .map(|(rgba, w, h, accent)| (state.art_url.clone(), rgba, w, h, accent))
+                } else {
+                    None
+                };
+                tx.send(AppEvent::MprisLoaded { state, art });
+            })
+            .ok();
+    }
+
+    fn queue_seek(&self, bus: String, target_us: i64) {
+        if let Ok(mut guard) = self.pending_seek.lock() {
+            *guard = Some((bus, target_us));
+        }
+        if self
+            .seek_worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let pending = Arc::clone(&self.pending_seek);
+            let running = Arc::clone(&self.seek_worker_running);
+            std::thread::Builder::new()
+                .name("mpris-seek".into())
+                .spawn(move || {
+                    loop {
+                        let next = pending.lock().ok().and_then(|mut g| g.take());
+                        let Some((b, pos)) = next else {
+                            running.store(false, Ordering::Release);
+                            if pending.lock().ok().is_some_and(|g| g.is_some())
+                                && running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                continue;
+                            }
+                            break;
+                        };
+                        dbus::mpris_set_position(&b, pos);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                })
+                .ok();
+        }
+    }
+
+    fn queue_volume(&self, bus: String, vol: f64) {
+        if let Ok(mut guard) = self.pending_vol.lock() {
+            *guard = Some((bus, vol));
+        }
+        if self
+            .vol_worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let pending = Arc::clone(&self.pending_vol);
+            let running = Arc::clone(&self.vol_worker_running);
+            std::thread::Builder::new()
+                .name("mpris-vol".into())
+                .spawn(move || {
+                    loop {
+                        let next = pending.lock().ok().and_then(|mut g| g.take());
+                        let Some((b, v)) = next else {
+                            running.store(false, Ordering::Release);
+                            if pending.lock().ok().is_some_and(|g| g.is_some())
+                                && running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                continue;
+                            }
+                            break;
+                        };
+                        dbus::mpris_set_volume(&b, v);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                })
+                .ok();
+        }
+    }
+
     pub fn advance_playback(&mut self, dt_secs: f32) {
-        if self.state.playing && self.state.length_us > 0 {
-            let delta_us = (f64::from(dt_secs) * 1_000_000.0).round() as i64;
-            self.state.position_us =
-                (self.state.position_us + delta_us).clamp(0, self.state.length_us);
+        if self.state.playing {
+            self.wave_phase =
+                (self.wave_phase + dt_secs.clamp(0.0, 0.25) * 3.4) % std::f32::consts::TAU;
+            if self.state.length_us > 0 {
+                let delta_us = (f64::from(dt_secs) * 1_000_000.0).round() as i64;
+                self.state.position_us =
+                    (self.state.position_us + delta_us).clamp(0, self.state.length_us);
+            }
         }
     }
 
     fn current_lyric_pair(&self) -> Option<(&str, &str)> {
-        if self.lyrics.is_empty() {
+        if !self.synced_lyrics_enabled || self.lyrics.is_empty() {
             return None;
         }
         let pos_ms = (self.state.position_us.max(0) / 1000) as u64;
@@ -188,6 +293,11 @@ impl Panel for MusicPanel {
     }
 
     fn on_open(&mut self, ctx: &mut PanelCtx) {
+        self.synced_lyrics_enabled = ctx.cfg.music.synced_lyrics;
+        if !self.synced_lyrics_enabled {
+            self.lyrics.clear();
+            self.lyrics_loading = false;
+        }
         self.spawn_poll(ctx.tx.clone());
     }
 
@@ -199,10 +309,6 @@ impl Panel for MusicPanel {
         lang: Lang,
         hits: &mut Vec<HitRegion>,
     ) {
-        if self.state.playing {
-            self.wave_phase = (self.wave_phase + 0.16) % std::f32::consts::TAU;
-        }
-
         if self.state.title.is_empty() {
             let art_r = RectF::new(area.cx() - 26.0, area.y + 34.0, 52.0, 52.0);
             p.fill_rounded_rect(art_r, 14.0, theme.card_bg);
@@ -300,7 +406,12 @@ impl Panel for MusicPanel {
             theme.card_hover,
         );
         hits.push(HitRegion::new(
-            self.vol_track,
+            RectF::new(
+                self.vol_track.x,
+                self.vol_track.y - 4.0,
+                self.vol_track.w,
+                self.vol_track.h + 8.0,
+            ),
             Action::MusicVolume(self.state.volume as f32),
         ));
 
@@ -309,6 +420,9 @@ impl Panel for MusicPanel {
         let pos_us = self.state.position_us.clamp(0, len_us);
         let prog = pos_us as f32 / len_us as f32;
         self.seek_track = RectF::new(area.x + 6.0, art.bottom() + 18.0, area.w - 12.0, 18.0);
+        if self.seek_track.bottom() + 18.0 > area.bottom() + 2.0 {
+            return;
+        }
         p.draw_wavy_seek(
             self.seek_track,
             prog,
@@ -317,7 +431,15 @@ impl Panel for MusicPanel {
             accent,
             theme.card_hover,
         );
-        hits.push(HitRegion::new(self.seek_track, Action::MusicSeek(prog)));
+        hits.push(HitRegion::new(
+            RectF::new(
+                self.seek_track.x,
+                self.seek_track.y - 4.0,
+                self.seek_track.w,
+                self.seek_track.h + 8.0,
+            ),
+            Action::MusicSeek(prog),
+        ));
 
         // Time stamps
         let pos_sec = pos_us / 1_000_000;
@@ -351,7 +473,22 @@ impl Panel for MusicPanel {
 
         // Lyrics area
         let lyrics_y = self.seek_track.bottom() + 22.0;
-        if let Some((cur, next)) = self.current_lyric_pair() {
+        if lyrics_y + 22.0 > area.bottom() + 2.0 {
+            return;
+        }
+        let toggle_w = (area.w - 24.0).clamp(80.0, 340.0);
+        if !self.synced_lyrics_enabled {
+            let toggle_r = RectF::new(area.cx() - toggle_w * 0.5, lyrics_y + 6.0, toggle_w, 22.0);
+            p.draw_text(
+                toggle_r,
+                i18n::t(lang, "music.lyrics_off"),
+                11.0,
+                FontWeight::Regular,
+                theme.subtext,
+                TextAlign::Center,
+            );
+            hits.push(HitRegion::new(toggle_r, Action::MusicToggleLyrics));
+        } else if let Some((cur, next)) = self.current_lyric_pair() {
             p.draw_text(
                 RectF::new(area.x + 12.0, lyrics_y, area.w - 24.0, 22.0),
                 cur,
@@ -360,7 +497,7 @@ impl Panel for MusicPanel {
                 theme.text,
                 TextAlign::Center,
             );
-            if !next.is_empty() {
+            if !next.is_empty() && lyrics_y + 40.0 <= area.bottom() + 2.0 {
                 p.draw_text(
                     RectF::new(area.x + 12.0, lyrics_y + 22.0, area.w - 24.0, 18.0),
                     next,
@@ -380,69 +517,89 @@ impl Panel for MusicPanel {
                 TextAlign::Center,
             );
         } else {
-            let toggle_r = RectF::new(area.cx() - 160.0, lyrics_y + 6.0, 320.0, 22.0);
+            let retry_r = RectF::new(area.cx() - toggle_w * 0.5, lyrics_y + 6.0, toggle_w, 22.0);
             p.draw_text(
-                toggle_r,
-                i18n::t(lang, "music.lyrics_off"),
+                retry_r,
+                i18n::t(lang, "music.lyrics_none"),
                 11.0,
                 FontWeight::Regular,
                 theme.subtext,
                 TextAlign::Center,
             );
-            hits.push(HitRegion::new(toggle_r, Action::MusicToggleLyrics));
+            hits.push(HitRegion::new(retry_r, Action::MusicToggleLyrics));
         }
     }
 
     fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
-        let Some(bus) = self.state.bus_name.clone() else {
-            if matches!(action, Action::MusicToggleLyrics) {
-                ctx.cfg.music.synced_lyrics = !ctx.cfg.music.synced_lyrics;
+        if matches!(action, Action::MusicToggleLyrics) {
+            if !ctx.cfg.music.synced_lyrics {
+                ctx.cfg.music.synced_lyrics = true;
+                self.synced_lyrics_enabled = true;
                 let _ = crate::config::save_config(ctx.cfg);
-                return true;
+                self.lyrics_requested.clear();
+                if !self.state.title.is_empty() {
+                    let key = format!("{} - {}", self.state.title, self.state.artist);
+                    self.lyrics_key = key.clone();
+                    self.lyrics_requested.insert(key.clone());
+                    self.lyrics_loading = true;
+                    spawn_lyrics_fetch(
+                        key,
+                        self.state.title.clone(),
+                        self.state.artist.clone(),
+                        ctx.tx.clone(),
+                    );
+                }
+            } else if self.lyrics.is_empty() && !self.lyrics_loading && !self.state.title.is_empty()
+            {
+                // Retry lyrics fetch when enabled but previously not found
+                let key = format!("{} - {}", self.state.title, self.state.artist);
+                self.lyrics_key = key.clone();
+                self.lyrics_requested.insert(key.clone());
+                self.lyrics_loading = true;
+                spawn_lyrics_fetch(
+                    key,
+                    self.state.title.clone(),
+                    self.state.artist.clone(),
+                    ctx.tx.clone(),
+                );
+            } else {
+                ctx.cfg.music.synced_lyrics = false;
+                self.synced_lyrics_enabled = false;
+                self.lyrics.clear();
+                self.lyrics_loading = false;
+                let _ = crate::config::save_config(ctx.cfg);
             }
+            return true;
+        }
+        let Some(bus) = self.state.bus_name.clone() else {
             return false;
         };
         match action {
             Action::MusicPrev => {
-                dbus::spawn_mpris_call(bus, "Previous");
-                self.spawn_poll(ctx.tx.clone());
+                self.spawn_action_and_poll(bus, "Previous", ctx.tx.clone());
                 true
             }
             Action::MusicPlayPause => {
-                dbus::spawn_mpris_call(bus, "PlayPause");
                 self.state.playing = !self.state.playing;
+                self.spawn_action_and_poll(bus, "PlayPause", ctx.tx.clone());
                 true
             }
             Action::MusicNext => {
-                dbus::spawn_mpris_call(bus, "Next");
-                self.spawn_poll(ctx.tx.clone());
+                self.spawn_action_and_poll(bus, "Next", ctx.tx.clone());
                 true
             }
             Action::MusicSeek(t) => {
-                let target_us =
-                    ((self.state.length_us.max(0) as f64) * f64::from(*t)).round() as i64;
+                let target_us = ((self.state.length_us.max(0) as f64)
+                    * f64::from(t.clamp(0.0, 1.0)))
+                .round() as i64;
                 self.state.position_us = target_us;
-                if self.last_seek_cmd.elapsed() >= Duration::from_millis(60) {
-                    self.last_seek_cmd = Instant::now();
-                    dbus::spawn_mpris_set_position(bus, target_us);
-                }
+                self.queue_seek(bus, target_us);
                 true
             }
             Action::MusicVolume(v) => {
-                self.state.volume = f64::from(*v);
-                if self.last_vol_cmd.elapsed() >= Duration::from_millis(60) {
-                    self.last_vol_cmd = Instant::now();
-                    dbus::spawn_mpris_set_volume(bus, f64::from(*v));
-                }
-                true
-            }
-            Action::MusicToggleLyrics => {
-                ctx.cfg.music.synced_lyrics = !ctx.cfg.music.synced_lyrics;
-                let _ = crate::config::save_config(ctx.cfg);
-                if ctx.cfg.music.synced_lyrics {
-                    self.lyrics_requested.clear();
-                    self.spawn_poll(ctx.tx.clone());
-                }
+                let clamped = f64::from(v.clamp(0.0, 1.0));
+                self.state.volume = clamped;
+                self.queue_volume(bus, clamped);
                 true
             }
             _ => false,
@@ -496,10 +653,7 @@ impl Panel for MusicPanel {
 
 impl MusicPanel {
     pub fn seek_fraction_at(&self, x: f32) -> Option<f32> {
-        if self.seek_track.w > 1.0
-            && (self.seek_track.y - 6.0..=self.seek_track.bottom() + 6.0)
-                .contains(&self.seek_track.cy())
-        {
+        if self.seek_track.w > 1.0 {
             return Some(((x - self.seek_track.x) / self.seek_track.w).clamp(0.0, 1.0));
         }
         None

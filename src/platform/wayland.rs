@@ -303,6 +303,7 @@ impl WaylandState {
         self.last_tick = now;
 
         let _ = self.host.tick(dt);
+        let _ = self.host.take_pending_window_action();
 
         // Sync dynamic dock creation / removal / resize from Settings
         let cur_spec = self.host.dock_spec();

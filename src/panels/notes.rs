@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use crate::config::{self, ThemeColors};
 use crate::geometry::RectF;
 use crate::i18n::{self, Lang};
-use crate::panels::clipboard::{copy_to_system_clipboard, read_system_clipboard};
+use crate::panels::clipboard::{copy_to_system_clipboard, read_system_clipboard_fast};
 use crate::panels::{Key, Panel, PanelCtx, PanelId};
 use crate::storage;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
+use crate::ui::scroll::ScrollState;
 use crate::ui::text_input::TextBox;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -22,8 +23,10 @@ struct NotesData {
 
 pub struct NotesPanel {
     pub editor: TextBox,
+    pub scroll: ScrollState,
     dirty: bool,
     last_edit: Instant,
+    last_copied: Option<Instant>,
 }
 
 impl Default for NotesPanel {
@@ -37,8 +40,10 @@ impl NotesPanel {
         let data: NotesData = storage::read_json(&config::data_dir().join("notes.json"));
         Self {
             editor: TextBox::with_text(data.text),
+            scroll: ScrollState::default(),
             dirty: false,
-            last_edit: Instant::now(),
+            last_edit: Instant::now() - Duration::from_secs(10),
+            last_copied: None,
         }
     }
 
@@ -74,6 +79,7 @@ impl Panel for NotesPanel {
 
     fn on_close(&mut self, _ctx: &mut PanelCtx) {
         self.editor.focused = false;
+        self.editor.selected_all = false;
         self.flush_if_due(true);
     }
 
@@ -85,7 +91,7 @@ impl Panel for NotesPanel {
         lang: Lang,
         hits: &mut Vec<HitRegion>,
     ) {
-        let box_r = RectF::new(area.x, area.y, area.w, area.h - 32.0);
+        let box_r = RectF::new(area.x, area.y, area.w, (area.h - 32.0).max(60.0));
         p.fill_rounded_rect(box_r, 12.0, theme.card_bg);
         p.stroke_rounded_rect(
             box_r,
@@ -99,6 +105,7 @@ impl Panel for NotesPanel {
         );
         let text_r = box_r.inset(12.0);
         if self.editor.text.is_empty() {
+            self.scroll.set_bounds(0.0, text_r.h);
             p.draw_text_wrapped(
                 text_r,
                 i18n::t(lang, "notes.placeholder"),
@@ -108,19 +115,34 @@ impl Panel for NotesPanel {
                 TextAlign::Left,
             );
         } else {
-            let shown = if self.editor.focused {
-                format!("{}|", self.editor.text)
+            if self.editor.selected_all {
+                p.fill_rounded_rect(text_r.inset(-4.0), 6.0, theme.accent.scale_alpha(0.18));
+            }
+            let shown = self.editor.display_with_caret();
+            let lines: Vec<&str> = shown.split('\n').collect();
+            let line_h = 17.0;
+            let (first, visible) = self.scroll.list_window(lines.len(), line_h, text_r.h);
+            let visible_text = lines
+                .iter()
+                .skip(first)
+                .take(visible.max(1))
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let draw_r = if lines.len() > visible {
+                RectF::new(text_r.x, text_r.y, (text_r.w - 8.0).max(40.0), text_r.h)
             } else {
-                self.editor.text.clone()
+                text_r
             };
             p.draw_text_wrapped(
-                text_r,
-                &shown,
+                draw_r,
+                &visible_text,
                 12.5,
                 FontWeight::Regular,
                 theme.text,
                 TextAlign::Left,
             );
+            self.scroll.draw_bar(p, box_r.inset(4.0), theme.text);
         }
         hits.push(HitRegion::new(box_r, Action::NotesFocus));
 
@@ -136,18 +158,34 @@ impl Panel for NotesPanel {
             TextAlign::Left,
         );
 
-        let clear_r = RectF::new(area.right() - 74.0, foot_y, 74.0, 24.0);
-        let copy_r = RectF::new(clear_r.x - 82.0, foot_y, 74.0, 24.0);
-        p.fill_rounded_rect(copy_r, 7.0, theme.card_bg);
+        let btn_w = 84.0;
+        let clear_r = RectF::new(area.right() - btn_w, foot_y, btn_w, 24.0);
+        let copy_r = RectF::new(clear_r.x - btn_w - 8.0, foot_y, btn_w, 24.0);
+        let copied_recently = self
+            .last_copied
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        p.fill_rounded_rect(
+            copy_r,
+            7.0,
+            if copied_recently {
+                theme.accent.scale_alpha(0.24)
+            } else {
+                theme.card_bg
+            },
+        );
         p.fill_rounded_rect(clear_r, 7.0, theme.card_bg);
         icons::draw_icon(
             p,
-            Icon::Copy,
+            if copied_recently {
+                Icon::Check
+            } else {
+                Icon::Copy
+            },
             RectF::new(copy_r.x + 8.0, copy_r.y + 5.0, 14.0, 14.0),
             theme.accent,
         );
         p.draw_text(
-            RectF::new(copy_r.x + 24.0, copy_r.y + 2.0, copy_r.w - 28.0, 20.0),
+            RectF::new(copy_r.x + 25.0, copy_r.y + 2.0, copy_r.w - 29.0, 20.0),
             i18n::t(lang, "notes.copy"),
             11.0,
             FontWeight::Medium,
@@ -161,7 +199,7 @@ impl Panel for NotesPanel {
             theme.subtext,
         );
         p.draw_text(
-            RectF::new(clear_r.x + 24.0, clear_r.y + 2.0, clear_r.w - 28.0, 20.0),
+            RectF::new(clear_r.x + 25.0, clear_r.y + 2.0, clear_r.w - 29.0, 20.0),
             i18n::t(lang, "notes.clear"),
             11.0,
             FontWeight::Medium,
@@ -179,11 +217,15 @@ impl Panel for NotesPanel {
                 true
             }
             Action::NotesCopy => {
-                copy_to_system_clipboard(&self.editor.text);
+                if !self.editor.text.is_empty() {
+                    copy_to_system_clipboard(&self.editor.text);
+                    self.last_copied = Some(Instant::now());
+                }
                 true
             }
             Action::NotesClear => {
                 self.editor.clear();
+                self.scroll.reset();
                 self.dirty = true;
                 self.flush_if_due(true);
                 true
@@ -218,6 +260,14 @@ impl Panel for NotesPanel {
                 self.editor.move_right();
                 true
             }
+            Key::Up => {
+                self.editor.move_up();
+                true
+            }
+            Key::Down => {
+                self.editor.move_down();
+                true
+            }
             Key::Home => {
                 self.editor.home();
                 true
@@ -231,8 +281,13 @@ impl Panel for NotesPanel {
                 self.mark_dirty();
                 true
             }
+            Key::Tab => {
+                self.editor.insert_str("  ");
+                self.mark_dirty();
+                true
+            }
             Key::Paste => {
-                if let Some(clip) = read_system_clipboard() {
+                if let Some(clip) = read_system_clipboard_fast() {
                     self.editor.insert_str(&clip);
                     self.mark_dirty();
                     return true;
@@ -240,16 +295,28 @@ impl Panel for NotesPanel {
                 false
             }
             Key::Copy => {
-                copy_to_system_clipboard(&self.editor.text);
-                true
+                if !self.editor.text.is_empty() {
+                    copy_to_system_clipboard(&self.editor.text);
+                    self.last_copied = Some(Instant::now());
+                    return true;
+                }
+                false
             }
             Key::SelectAll => {
-                self.editor.clear();
-                self.mark_dirty();
+                self.editor.select_all();
                 true
             }
-            _ => false,
+            Key::Escape => {
+                self.editor.selected_all = false;
+                self.editor.focused = false;
+                self.flush_if_due(true);
+                true
+            }
         }
+    }
+
+    fn on_wheel(&mut self, delta_y: f32) -> bool {
+        self.scroll.scroll_by(delta_y)
     }
 
     fn wants_keyboard(&self) -> bool {
@@ -257,6 +324,6 @@ impl Panel for NotesPanel {
     }
 
     fn holds_open(&self) -> bool {
-        self.editor.focused && !self.editor.text.is_empty()
+        self.editor.focused && self.dirty && self.last_edit.elapsed() < Duration::from_secs(2)
     }
 }

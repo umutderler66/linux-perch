@@ -1,7 +1,8 @@
 //! File Shelf tab: remembers dropped or picked paths with Copy/Move mode and quick actions.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,7 @@ use crate::storage;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
+use crate::ui::scroll::ScrollState;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ShelfData {
@@ -23,9 +25,17 @@ struct ShelfData {
     paths: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug)]
+struct CachedMeta {
+    size_str: String,
+    is_dir: bool,
+}
+
 pub struct ShelfPanel {
     pub move_mode: bool,
     pub paths: Vec<PathBuf>,
+    pub scroll: ScrollState,
+    meta_cache: HashMap<PathBuf, CachedMeta>,
 }
 
 impl Default for ShelfPanel {
@@ -37,10 +47,14 @@ impl Default for ShelfPanel {
 impl ShelfPanel {
     pub fn new() -> Self {
         let data: ShelfData = storage::read_json(&config::data_dir().join("shelf.json"));
-        Self {
+        let mut s = Self {
             move_mode: data.move_mode,
             paths: data.paths,
-        }
+            scroll: ScrollState::default(),
+            meta_cache: HashMap::new(),
+        };
+        s.refresh_meta_cache();
+        s
     }
 
     pub fn set_demo_data(&mut self) {
@@ -50,6 +64,39 @@ impl ShelfPanel {
             PathBuf::from("/home/user/Downloads/linux-perch-v1.0.0.tar.gz"),
             PathBuf::from("/home/user/Videos/demo-capture.mp4"),
         ];
+        self.meta_cache.clear();
+        for p in &self.paths {
+            self.meta_cache.insert(
+                p.clone(),
+                CachedMeta {
+                    size_str: "Staged".into(),
+                    is_dir: false,
+                },
+            );
+        }
+    }
+
+    fn refresh_meta_cache(&mut self) {
+        for p in &self.paths {
+            if !self.meta_cache.contains_key(p) {
+                let meta = match std::fs::metadata(p) {
+                    Ok(m) => CachedMeta {
+                        size_str: if m.is_dir() {
+                            "Folder".into()
+                        } else {
+                            format_bytes(m.len())
+                        },
+                        is_dir: m.is_dir(),
+                    },
+                    Err(_) => CachedMeta {
+                        size_str: "Staged".into(),
+                        is_dir: false,
+                    },
+                };
+                self.meta_cache.insert(p.clone(), meta);
+            }
+        }
+        self.meta_cache.retain(|k, _| self.paths.contains(k));
     }
 
     pub fn add_paths(&mut self, dropped: Vec<PathBuf>) {
@@ -59,6 +106,8 @@ impl ShelfPanel {
             }
         }
         self.paths.truncate(24);
+        self.scroll.reset();
+        self.refresh_meta_cache();
         self.save();
     }
 
@@ -136,7 +185,7 @@ impl Panel for ShelfPanel {
         hits.push(HitRegion::new(add_r, Action::ShelfPickFiles));
 
         if !self.paths.is_empty() {
-            let clr_r = RectF::new(area.right() - 72.0, area.y, 72.0, 26.0);
+            let clr_r = RectF::new(area.right() - 78.0, area.y, 78.0, 26.0);
             p.fill_rounded_rect(clr_r, 8.0, theme.card_bg);
             p.draw_text(
                 clr_r,
@@ -150,7 +199,8 @@ impl Panel for ShelfPanel {
         }
 
         if self.paths.is_empty() {
-            let drop_r = RectF::new(area.x, area.y + 38.0, area.w, area.h - 42.0);
+            let drop_r = RectF::new(area.x, area.y + 38.0, area.w, (area.h - 42.0).max(60.0));
+            self.scroll.set_bounds(0.0, drop_r.h);
             p.fill_rounded_rect(drop_r, 14.0, theme.card_bg);
             p.stroke_rounded_rect(drop_r, 14.0, 1.2, theme.border);
             icons::draw_icon(
@@ -167,28 +217,45 @@ impl Panel for ShelfPanel {
                 theme.subtext,
                 TextAlign::Center,
             );
+            hits.push(HitRegion::new(drop_r, Action::ShelfPickFiles));
             return;
         }
 
-        let mut y = area.y + 36.0;
-        for (idx, path) in self.paths.iter().enumerate() {
-            if y + 36.0 > area.bottom() {
+        let list_top = area.y + 36.0;
+        let list_area = RectF::new(
+            area.x,
+            list_top,
+            area.w,
+            (area.bottom() - list_top).max(0.0),
+        );
+        let stride = 38.0;
+        let (first, visible) = self
+            .scroll
+            .list_window(self.paths.len(), stride, list_area.h);
+        let has_bar = self.paths.len() > visible;
+        let row_w = if has_bar { area.w - 8.0 } else { area.w };
+
+        let mut y = list_top;
+        for (idx, path) in self.paths.iter().enumerate().skip(first).take(visible) {
+            if y + 33.0 > area.bottom() + 1.0 {
                 break;
             }
-            let row = RectF::new(area.x, y, area.w, 33.0);
+            let row = RectF::new(area.x, y, row_w, 33.0);
             p.fill_rounded_rect(row, 9.0, theme.card_bg);
 
-            let icon = file_icon(path);
+            let cached = self.meta_cache.get(path);
+            let is_dir = cached.is_some_and(|m| m.is_dir);
+            let size_str = cached.map(|m| m.size_str.as_str()).unwrap_or("Staged");
+
+            let icon = file_icon(path, is_dir);
             let badge = RectF::new(row.x + 8.0, row.y + 6.0, 21.0, 21.0);
             p.fill_rounded_rect(badge, 6.0, theme.accent.scale_alpha(0.22));
             icons::draw_icon(p, icon, badge.inset(3.0), theme.accent);
 
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("item");
-            let size_str = std::fs::metadata(path)
-                .map(|m| format_bytes(m.len()))
-                .unwrap_or_else(|_| "Staged".to_string());
+            let text_w = (row.w - 96.0).max(40.0);
             p.draw_text(
-                RectF::new(row.x + 36.0, row.y + 3.0, row.w - 150.0, 16.0),
+                RectF::new(row.x + 36.0, row.y + 3.0, text_w, 16.0),
                 name,
                 12.0,
                 FontWeight::SemiBold,
@@ -196,7 +263,7 @@ impl Panel for ShelfPanel {
                 TextAlign::Left,
             );
             p.draw_text(
-                RectF::new(row.x + 36.0, row.y + 18.0, row.w - 150.0, 13.0),
+                RectF::new(row.x + 36.0, row.y + 18.0, text_w, 13.0),
                 &format!("{}  •  {}", size_str, path.display()),
                 9.5,
                 FontWeight::Regular,
@@ -204,7 +271,7 @@ impl Panel for ShelfPanel {
                 TextAlign::Left,
             );
             hits.push(HitRegion::new(
-                RectF::new(row.x, row.y, row.w - 60.0, row.h),
+                RectF::new(row.x, row.y, (row.w - 58.0).max(40.0), row.h),
                 Action::ShelfOpenItem(idx),
             ));
 
@@ -216,8 +283,9 @@ impl Panel for ShelfPanel {
             icons::draw_icon(p, Icon::Close, del_r.inset(4.0), theme.subtext);
             hits.push(HitRegion::new(del_r, Action::ShelfRemoveItem(idx)));
 
-            y += 38.0;
+            y += stride;
         }
+        self.scroll.draw_bar(p, list_area, theme.text);
     }
 
     fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
@@ -245,6 +313,7 @@ impl Panel for ShelfPanel {
                     desktop::open_target(&p.display().to_string());
                     if self.move_mode {
                         self.paths.remove(*idx);
+                        self.meta_cache.remove(&p);
                         self.save();
                     }
                 }
@@ -258,13 +327,16 @@ impl Panel for ShelfPanel {
             }
             Action::ShelfRemoveItem(idx) => {
                 if *idx < self.paths.len() {
-                    self.paths.remove(*idx);
+                    let removed = self.paths.remove(*idx);
+                    self.meta_cache.remove(&removed);
                     self.save();
                 }
                 true
             }
             Action::ShelfClear => {
                 self.paths.clear();
+                self.meta_cache.clear();
+                self.scroll.reset();
                 self.save();
                 true
             }
@@ -279,12 +351,18 @@ impl Panel for ShelfPanel {
         }
         false
     }
+
+    fn on_wheel(&mut self, delta_y: f32) -> bool {
+        self.scroll.scroll_by(delta_y)
+    }
 }
 
 fn pick_multiple_files() -> Vec<PathBuf> {
     if command_exists("zenity")
         && let Ok(out) = Command::new("zenity")
             .args(["--file-selection", "--multiple", "--separator=\n"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
         && out.status.success()
     {
@@ -298,6 +376,8 @@ fn pick_multiple_files() -> Vec<PathBuf> {
     if command_exists("kdialog")
         && let Ok(out) = Command::new("kdialog")
             .args(["--getopenfilename", "--multiple", "--separate-output"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
         && out.status.success()
     {
@@ -311,8 +391,8 @@ fn pick_multiple_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn file_icon(path: &std::path::Path) -> Icon {
-    if path.is_dir() {
+fn file_icon(path: &std::path::Path, is_dir: bool) -> Icon {
+    if is_dir {
         return Icon::Folder;
     }
     match path

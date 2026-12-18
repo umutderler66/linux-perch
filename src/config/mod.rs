@@ -111,8 +111,8 @@ pub enum IdleMode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DodgeMode {
-    #[default]
     Slim,
+    #[default]
     Off,
 }
 
@@ -221,7 +221,7 @@ impl Default for IslandCfg {
             hover_delay_ms: 220,
             collapse_delay_ms: 380,
             hide_in_fullscreen: true,
-            dodge: DodgeMode::Slim,
+            dodge: DodgeMode::Off,
             idle: IdleMode::Clock,
             slim_w: 120.0,
             slim_h: 5.0,
@@ -789,6 +789,9 @@ mod tests {
     fn empty_toml_uses_defaults() {
         let parsed: Config = toml::from_str("").expect("empty toml");
         assert_eq!(parsed, Config::default());
+        assert!(!parsed.dock.enabled);
+        assert!(parsed.dock.hide_system_bar);
+        assert_eq!(parsed.island.dodge, DodgeMode::Off);
     }
 
     #[test]

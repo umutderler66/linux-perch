@@ -1,6 +1,9 @@
 //! Pure-Rust vector and text renderer powered by `tiny-skia` and `cosmic-text`.
 
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::BufWriter;
 use std::path::Path as FsPath;
 
@@ -17,14 +20,17 @@ use crate::animation::{smooth, wave_points};
 use crate::config::{Rgba, Shape, ThemeColors};
 use crate::geometry::{Edge, RectF, shoulder_points};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+const TEXT_CACHE_MAX: usize = 256;
+const WIDTH_CACHE_MAX: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TextAlign {
     Left,
     Center,
     Right,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FontWeight {
     Regular,
     Medium,
@@ -41,12 +47,112 @@ impl FontWeight {
     }
 }
 
+struct TextCacheEntry {
+    text: String,
+    font_px_bits: u32,
+    w_px_bits: u32,
+    h_px_bits: u32,
+    weight: FontWeight,
+    align: TextAlign,
+    wrapped: bool,
+    last_gen: u64,
+    buffer: Buffer,
+}
+
+impl TextCacheEntry {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        text: &str,
+        font_px_bits: u32,
+        w_px_bits: u32,
+        h_px_bits: u32,
+        weight: FontWeight,
+        align: TextAlign,
+        wrapped: bool,
+    ) -> bool {
+        self.font_px_bits == font_px_bits
+            && self.w_px_bits == w_px_bits
+            && self.h_px_bits == h_px_bits
+            && self.weight == weight
+            && self.align == align
+            && self.wrapped == wrapped
+            && self.text == text
+    }
+}
+
+struct WidthCacheEntry {
+    text: String,
+    font_px_bits: u32,
+    weight: FontWeight,
+    last_gen: u64,
+    width_px: f32,
+}
+
+impl WidthCacheEntry {
+    fn matches(&self, text: &str, font_px_bits: u32, weight: FontWeight) -> bool {
+        self.font_px_bits == font_px_bits && self.weight == weight && self.text == text
+    }
+}
+
+fn hash_text_key(
+    text: &str,
+    font_px_bits: u32,
+    w_px_bits: u32,
+    h_px_bits: u32,
+    weight: FontWeight,
+    align: TextAlign,
+    wrapped: bool,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    font_px_bits.hash(&mut hasher);
+    w_px_bits.hash(&mut hasher);
+    h_px_bits.hash(&mut hasher);
+    weight.hash(&mut hasher);
+    align.hash(&mut hasher);
+    wrapped.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_width_key(text: &str, font_px_bits: u32, weight: FontWeight) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    font_px_bits.hash(&mut hasher);
+    weight.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn prepare_mask<'a>(
+    scratch_mask: &'a mut Option<Mask>,
+    width: u32,
+    height: u32,
+    path: &Path,
+) -> Option<&'a Mask> {
+    let needs_alloc = scratch_mask
+        .as_ref()
+        .is_none_or(|m| m.width() != width || m.height() != height);
+    if needs_alloc {
+        *scratch_mask = Mask::new(width, height);
+    } else if let Some(mask) = scratch_mask.as_mut() {
+        mask.clear();
+    }
+    let mask = scratch_mask.as_mut()?;
+    mask.fill_path(path, FillRule::Winding, true, Transform::identity());
+    Some(mask)
+}
+
 pub struct Painter {
     pub pixmap: Pixmap,
     pub scale: f32,
     font_system: FontSystem,
     swash_cache: SwashCache,
     sans_family: Option<String>,
+    scratch_mask: Option<Mask>,
+    scratch_icon: Option<Pixmap>,
+    text_cache: HashMap<u64, TextCacheEntry>,
+    width_cache: HashMap<u64, WidthCacheEntry>,
+    frame_gen: u64,
 }
 
 fn resolve_default_sans_family(font_system: &FontSystem) -> Option<String> {
@@ -91,6 +197,11 @@ impl Painter {
             font_system,
             swash_cache: SwashCache::new(),
             sans_family,
+            scratch_mask: None,
+            scratch_icon: None,
+            text_cache: HashMap::with_capacity(64),
+            width_cache: HashMap::with_capacity(64),
+            frame_gen: 0,
         }
     }
 
@@ -98,10 +209,11 @@ impl Painter {
         let w = width_px.max(1);
         let h = height_px.max(1);
         self.scale = scale.max(0.5);
+        self.frame_gen = self.frame_gen.wrapping_add(1);
         if self.pixmap.width() != w || self.pixmap.height() != h {
             self.pixmap = Pixmap::new(w, h).expect("resize tiny-skia pixmap");
         } else {
-            self.pixmap.fill(Color::TRANSPARENT);
+            self.pixmap.data_mut().fill(0);
         }
     }
 
@@ -446,8 +558,6 @@ impl Painter {
         // Subtle vertical gloss highlight at top for glass depth
         if rect.h > 16.0 {
             let gloss_h = (rect.h * 0.35).min(48.0);
-            let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height()).unwrap();
-            mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
             let stops = vec![
                 GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 16)),
                 GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
@@ -463,6 +573,11 @@ impl Painter {
                 self.px(rect.y),
                 self.px(rect.w),
                 self.px(gloss_h),
+            ) && let Some(mask) = prepare_mask(
+                &mut self.scratch_mask,
+                self.pixmap.width(),
+                self.pixmap.height(),
+                &path,
             ) {
                 let paint = Paint {
                     shader,
@@ -470,7 +585,7 @@ impl Painter {
                     ..Paint::default()
                 };
                 self.pixmap
-                    .fill_rect(gr, &paint, Transform::identity(), Some(&mask));
+                    .fill_rect(gr, &paint, Transform::identity(), Some(mask));
             }
         }
 
@@ -612,7 +727,14 @@ impl Painter {
         if img_w == 0 || img_h == 0 || rgba.len() < (img_w * img_h * 4) as usize {
             return;
         }
-        let Some(mut src) = Pixmap::new(img_w, img_h) else {
+        let need_icon_alloc = self
+            .scratch_icon
+            .as_ref()
+            .is_none_or(|p| p.width() != img_w || p.height() != img_h);
+        if need_icon_alloc {
+            self.scratch_icon = Pixmap::new(img_w, img_h);
+        }
+        let Some(src) = self.scratch_icon.as_mut() else {
             return;
         };
         let dst = src.data_mut();
@@ -632,18 +754,26 @@ impl Painter {
         let Some(clip_path) = self.rounded_rect_path(rect, radius_dip) else {
             return;
         };
-        let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height()).unwrap();
-        mask.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
-
         let sx = self.px(rect.w) / img_w as f32;
         let sy = self.px(rect.h) / img_h as f32;
         let xform = Transform::from_scale(sx, sy).post_translate(self.px(rect.x), self.px(rect.y));
+        let Some(mask) = prepare_mask(
+            &mut self.scratch_mask,
+            self.pixmap.width(),
+            self.pixmap.height(),
+            &clip_path,
+        ) else {
+            return;
+        };
+        let Some(src_ref) = self.scratch_icon.as_ref() else {
+            return;
+        };
         let paint = PixmapPaint {
             quality: tiny_skia::FilterQuality::Bilinear,
             ..PixmapPaint::default()
         };
         self.pixmap
-            .draw_pixmap(0, 0, src.as_ref(), &paint, xform, Some(&mask));
+            .draw_pixmap(0, 0, src_ref.as_ref(), &paint, xform, Some(mask));
     }
 
     /// Draws single-line text with ellipsis and vertical centering inside `rect`.
@@ -656,41 +786,7 @@ impl Painter {
         color: Rgba,
         align: TextAlign,
     ) {
-        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.3 == 0 {
-            return;
-        }
-        let font_px = self.px(size_dip).max(6.0);
-        let line_h = (font_px * 1.25).round().max(font_px + 2.0);
-        let metrics = Metrics::new(font_px, line_h);
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        let w_px = self.px(rect.w);
-        let h_px = self.px(rect.h);
-        let cosmic_align = match align {
-            TextAlign::Left => Align::Left,
-            TextAlign::Center => Align::Center,
-            TextAlign::Right => Align::Right,
-        };
-
-        {
-            let mut borrowed = buffer.borrow_with(&mut self.font_system);
-            borrowed.set_wrap(Wrap::None);
-            borrowed.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-            borrowed.set_size(Some(w_px), Some(h_px.max(line_h)));
-            let attrs = Attrs::new()
-                .family(
-                    self.sans_family
-                        .as_deref()
-                        .map(Family::Name)
-                        .unwrap_or(Family::SansSerif),
-                )
-                .weight(weight.to_cosmic());
-            borrowed.set_text(text, &attrs, Shaping::Advanced, Some(cosmic_align));
-            borrowed.shape_until_scroll(false);
-        }
-
-        let base_x = self.px(rect.x);
-        let base_y = self.px(rect.y) + ((h_px - line_h) * 0.5);
-        self.blit_text_buffer(&mut buffer, base_x, base_y, color, Some(rect));
+        self.draw_text_cached(rect, text, size_dip, weight, color, align, false);
     }
 
     /// Draws wrapped multi-line text inside `rect`.
@@ -703,45 +799,137 @@ impl Painter {
         color: Rgba,
         align: TextAlign,
     ) {
+        self.draw_text_cached(rect, text, size_dip, weight, color, align, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_cached(
+        &mut self,
+        rect: RectF,
+        text: &str,
+        size_dip: f32,
+        weight: FontWeight,
+        color: Rgba,
+        align: TextAlign,
+        wrapped: bool,
+    ) {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 || color.3 == 0 {
             return;
         }
         let font_px = self.px(size_dip).max(6.0);
-        let line_h = (font_px * 1.32).round().max(font_px + 2.0);
-        let metrics = Metrics::new(font_px, line_h);
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        let line_h = if wrapped {
+            (font_px * 1.32).round().max(font_px + 2.0)
+        } else {
+            (font_px * 1.25).round().max(font_px + 2.0)
+        };
         let w_px = self.px(rect.w);
         let h_px = self.px(rect.h);
-        let cosmic_align = match align {
-            TextAlign::Left => Align::Left,
-            TextAlign::Center => Align::Center,
-            TextAlign::Right => Align::Right,
+        let buf_h = if wrapped { h_px } else { h_px.max(line_h) };
+
+        let font_px_bits = font_px.to_bits();
+        let w_px_bits = w_px.to_bits();
+        let h_px_bits = buf_h.to_bits();
+        let key_hash = hash_text_key(
+            text,
+            font_px_bits,
+            w_px_bits,
+            h_px_bits,
+            weight,
+            align,
+            wrapped,
+        );
+
+        let hit = if let Some(entry) = self.text_cache.get_mut(&key_hash)
+            && entry.matches(
+                text,
+                font_px_bits,
+                w_px_bits,
+                h_px_bits,
+                weight,
+                align,
+                wrapped,
+            ) {
+            entry.last_gen = self.frame_gen;
+            true
+        } else {
+            false
         };
 
-        {
-            let mut borrowed = buffer.borrow_with(&mut self.font_system);
-            borrowed.set_wrap(Wrap::WordOrGlyph);
-            borrowed.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Height(h_px)));
-            borrowed.set_size(Some(w_px), Some(h_px));
-            let attrs = Attrs::new()
-                .family(
-                    self.sans_family
-                        .as_deref()
-                        .map(Family::Name)
-                        .unwrap_or(Family::SansSerif),
-                )
-                .weight(weight.to_cosmic());
-            borrowed.set_text(text, &attrs, Shaping::Advanced, Some(cosmic_align));
-            borrowed.shape_until_scroll(false);
+        if !hit {
+            if self.text_cache.len() >= TEXT_CACHE_MAX {
+                let cur_gen = self.frame_gen;
+                self.text_cache
+                    .retain(|_, e| cur_gen.saturating_sub(e.last_gen) <= 4);
+                if self.text_cache.len() >= TEXT_CACHE_MAX {
+                    self.text_cache.retain(|_, e| e.last_gen == cur_gen);
+                }
+                if self.text_cache.len() >= TEXT_CACHE_MAX {
+                    self.text_cache.clear();
+                }
+            }
+            let metrics = Metrics::new(font_px, line_h);
+            let mut buffer = Buffer::new(&mut self.font_system, metrics);
+            let cosmic_align = match align {
+                TextAlign::Left => Align::Left,
+                TextAlign::Center => Align::Center,
+                TextAlign::Right => Align::Right,
+            };
+            {
+                let mut borrowed = buffer.borrow_with(&mut self.font_system);
+                if wrapped {
+                    borrowed.set_wrap(Wrap::WordOrGlyph);
+                    borrowed.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Height(buf_h)));
+                } else {
+                    borrowed.set_wrap(Wrap::None);
+                    borrowed.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+                }
+                borrowed.set_size(Some(w_px), Some(buf_h));
+                let attrs = Attrs::new()
+                    .family(
+                        self.sans_family
+                            .as_deref()
+                            .map(Family::Name)
+                            .unwrap_or(Family::SansSerif),
+                    )
+                    .weight(weight.to_cosmic());
+                borrowed.set_text(text, &attrs, Shaping::Advanced, Some(cosmic_align));
+                borrowed.shape_until_scroll(false);
+            }
+            self.text_cache.insert(
+                key_hash,
+                TextCacheEntry {
+                    text: text.to_string(),
+                    font_px_bits,
+                    w_px_bits,
+                    h_px_bits,
+                    weight,
+                    align,
+                    wrapped,
+                    last_gen: self.frame_gen,
+                    buffer,
+                },
+            );
         }
 
-        self.blit_text_buffer(
-            &mut buffer,
-            self.px(rect.x),
-            self.px(rect.y),
-            color,
-            Some(rect),
-        );
+        let base_x = self.px(rect.x);
+        let base_y = if wrapped {
+            self.px(rect.y)
+        } else {
+            self.px(rect.y) + ((h_px - line_h) * 0.5)
+        };
+        if let Some(entry) = self.text_cache.get(&key_hash) {
+            blit_text_buffer_into(
+                &mut self.pixmap,
+                &mut self.swash_cache,
+                &mut self.font_system,
+                self.scale,
+                &entry.buffer,
+                base_x,
+                base_y,
+                color,
+                Some(rect),
+            );
+        }
     }
 
     /// Measures single-line text width in DIPs.
@@ -750,6 +938,24 @@ impl Painter {
             return 0.0;
         }
         let font_px = self.px(size_dip).max(6.0);
+        let font_px_bits = font_px.to_bits();
+        let key_hash = hash_width_key(text, font_px_bits, weight);
+        if let Some(entry) = self.width_cache.get_mut(&key_hash)
+            && entry.matches(text, font_px_bits, weight)
+        {
+            entry.last_gen = self.frame_gen;
+            return entry.width_px / self.scale;
+        }
+
+        if self.width_cache.len() >= WIDTH_CACHE_MAX {
+            let cur_gen = self.frame_gen;
+            self.width_cache
+                .retain(|_, e| cur_gen.saturating_sub(e.last_gen) <= 8);
+            if self.width_cache.len() >= WIDTH_CACHE_MAX {
+                self.width_cache.clear();
+            }
+        }
+
         let metrics = Metrics::new(font_px, font_px * 1.25);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         {
@@ -771,152 +977,17 @@ impl Painter {
             .layout_runs()
             .map(|r| r.line_w)
             .fold(0.0_f32, f32::max);
+        self.width_cache.insert(
+            key_hash,
+            WidthCacheEntry {
+                text: text.to_string(),
+                font_px_bits,
+                weight,
+                last_gen: self.frame_gen,
+                width_px: max_w,
+            },
+        );
         max_w / self.scale
-    }
-
-    fn blit_text_buffer(
-        &mut self,
-        buffer: &mut Buffer,
-        offset_x: f32,
-        offset_y: f32,
-        color: Rgba,
-        clip_dip: Option<RectF>,
-    ) {
-        let pw = self.pixmap.width() as i32;
-        let ph = self.pixmap.height() as i32;
-        let (clip_l, clip_t, clip_r, clip_b) = match clip_dip {
-            Some(c) => (
-                (self.px(c.x).floor() as i32).max(0),
-                (self.px(c.y).floor() as i32).max(0),
-                (self.px(c.right()).ceil() as i32).min(pw),
-                (self.px(c.bottom()).ceil() as i32).min(ph),
-            ),
-            None => (0, 0, pw, ph),
-        };
-        if clip_l >= clip_r || clip_t >= clip_b {
-            return;
-        }
-
-        let base = TextColor::rgba(color.0, color.1, color.2, color.3);
-        let data = self.pixmap.data_mut();
-
-        for run in buffer.layout_runs() {
-            for glyph in run.glyphs {
-                let physical = glyph.physical((offset_x, offset_y + run.line_y), 1.0);
-                let gcolor = glyph.color_opt.unwrap_or(base);
-                let Some(img) = self
-                    .swash_cache
-                    .get_image(&mut self.font_system, physical.cache_key)
-                    .as_ref()
-                else {
-                    continue;
-                };
-                let gx = physical.x + img.placement.left;
-                let gy = physical.y - img.placement.top;
-                let gw = img.placement.width as i32;
-                let gh = img.placement.height as i32;
-                if gw <= 0 || gh <= 0 {
-                    continue;
-                }
-
-                match img.content {
-                    SwashContent::Mask => {
-                        let [sr, sg, sb, sa_base] = gcolor.as_rgba();
-                        let mut i = 0usize;
-                        for dy in 0..gh {
-                            let py = gy + dy;
-                            if py < clip_t || py >= clip_b {
-                                i += gw as usize;
-                                continue;
-                            }
-                            for dx in 0..gw {
-                                let cov = img.data[i];
-                                i += 1;
-                                if cov == 0 {
-                                    continue;
-                                }
-                                let px = gx + dx;
-                                if px < clip_l || px >= clip_r {
-                                    continue;
-                                }
-                                let sa = (u16::from(sa_base) * u16::from(cov) + 127) / 255;
-                                blend_premul_pixel(
-                                    data,
-                                    pw as usize,
-                                    px as usize,
-                                    py as usize,
-                                    [sr, sg, sb, sa as u8],
-                                );
-                            }
-                        }
-                    }
-                    SwashContent::Color => {
-                        let mut i = 0usize;
-                        for dy in 0..gh {
-                            let py = gy + dy;
-                            if py < clip_t || py >= clip_b {
-                                i += (gw as usize) * 4;
-                                continue;
-                            }
-                            for dx in 0..gw {
-                                let sr = img.data[i];
-                                let sg = img.data[i + 1];
-                                let sb = img.data[i + 2];
-                                let sa = img.data[i + 3];
-                                i += 4;
-                                if sa == 0 {
-                                    continue;
-                                }
-                                let px = gx + dx;
-                                if px < clip_l || px >= clip_r {
-                                    continue;
-                                }
-                                blend_premul_pixel(
-                                    data,
-                                    pw as usize,
-                                    px as usize,
-                                    py as usize,
-                                    [sr, sg, sb, sa],
-                                );
-                            }
-                        }
-                    }
-                    SwashContent::SubpixelMask => {
-                        let [sr, sg, sb, sa_base] = gcolor.as_rgba();
-                        let mut i = 0usize;
-                        for dy in 0..gh {
-                            let py = gy + dy;
-                            if py < clip_t || py >= clip_b {
-                                i += (gw as usize) * 3;
-                                continue;
-                            }
-                            for dx in 0..gw {
-                                let cov = ((u16::from(img.data[i])
-                                    + u16::from(img.data[i + 1])
-                                    + u16::from(img.data[i + 2]))
-                                    / 3) as u8;
-                                i += 3;
-                                if cov == 0 {
-                                    continue;
-                                }
-                                let px = gx + dx;
-                                if px < clip_l || px >= clip_r {
-                                    continue;
-                                }
-                                let sa = (u16::from(sa_base) * u16::from(cov) + 127) / 255;
-                                blend_premul_pixel(
-                                    data,
-                                    pw as usize,
-                                    px as usize,
-                                    py as usize,
-                                    [sr, sg, sb, sa as u8],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     fn rounded_rect_path(&self, rect: RectF, radius_dip: f32) -> Option<Path> {
@@ -1056,6 +1127,154 @@ impl Painter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn blit_text_buffer_into(
+    pixmap: &mut Pixmap,
+    swash_cache: &mut SwashCache,
+    font_system: &mut FontSystem,
+    scale: f32,
+    buffer: &Buffer,
+    offset_x: f32,
+    offset_y: f32,
+    color: Rgba,
+    clip_dip: Option<RectF>,
+) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let (clip_l, clip_t, clip_r, clip_b) = match clip_dip {
+        Some(c) => (
+            ((c.x * scale).floor() as i32).max(0),
+            ((c.y * scale).floor() as i32).max(0),
+            ((c.right() * scale).ceil() as i32).min(pw),
+            ((c.bottom() * scale).ceil() as i32).min(ph),
+        ),
+        None => (0, 0, pw, ph),
+    };
+    if clip_l >= clip_r || clip_t >= clip_b {
+        return;
+    }
+
+    let base = TextColor::rgba(color.0, color.1, color.2, color.3);
+    let data = pixmap.data_mut();
+
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let physical = glyph.physical((offset_x, offset_y + run.line_y), 1.0);
+            let gcolor = glyph.color_opt.unwrap_or(base);
+            let Some(img) = swash_cache
+                .get_image(font_system, physical.cache_key)
+                .as_ref()
+            else {
+                continue;
+            };
+            let gx = physical.x + img.placement.left;
+            let gy = physical.y - img.placement.top;
+            let gw = img.placement.width as i32;
+            let gh = img.placement.height as i32;
+            if gw <= 0 || gh <= 0 {
+                continue;
+            }
+
+            match img.content {
+                SwashContent::Mask => {
+                    let [sr, sg, sb, sa_base] = gcolor.as_rgba();
+                    let mut i = 0usize;
+                    for dy in 0..gh {
+                        let py = gy + dy;
+                        if py < clip_t || py >= clip_b {
+                            i += gw as usize;
+                            continue;
+                        }
+                        for dx in 0..gw {
+                            let cov = img.data[i];
+                            i += 1;
+                            if cov == 0 {
+                                continue;
+                            }
+                            let px = gx + dx;
+                            if px < clip_l || px >= clip_r {
+                                continue;
+                            }
+                            let sa = (u16::from(sa_base) * u16::from(cov) + 127) / 255;
+                            blend_premul_pixel(
+                                data,
+                                pw as usize,
+                                px as usize,
+                                py as usize,
+                                [sr, sg, sb, sa as u8],
+                            );
+                        }
+                    }
+                }
+                SwashContent::Color => {
+                    let mut i = 0usize;
+                    for dy in 0..gh {
+                        let py = gy + dy;
+                        if py < clip_t || py >= clip_b {
+                            i += (gw as usize) * 4;
+                            continue;
+                        }
+                        for dx in 0..gw {
+                            let sr = img.data[i];
+                            let sg = img.data[i + 1];
+                            let sb = img.data[i + 2];
+                            let sa = img.data[i + 3];
+                            i += 4;
+                            if sa == 0 {
+                                continue;
+                            }
+                            let px = gx + dx;
+                            if px < clip_l || px >= clip_r {
+                                continue;
+                            }
+                            blend_premul_pixel(
+                                data,
+                                pw as usize,
+                                px as usize,
+                                py as usize,
+                                [sr, sg, sb, sa],
+                            );
+                        }
+                    }
+                }
+                SwashContent::SubpixelMask => {
+                    let [sr, sg, sb, sa_base] = gcolor.as_rgba();
+                    let mut i = 0usize;
+                    for dy in 0..gh {
+                        let py = gy + dy;
+                        if py < clip_t || py >= clip_b {
+                            i += (gw as usize) * 3;
+                            continue;
+                        }
+                        for dx in 0..gw {
+                            let cov = ((u16::from(img.data[i])
+                                + u16::from(img.data[i + 1])
+                                + u16::from(img.data[i + 2]))
+                                / 3) as u8;
+                            i += 3;
+                            if cov == 0 {
+                                continue;
+                            }
+                            let px = gx + dx;
+                            if px < clip_l || px >= clip_r {
+                                continue;
+                            }
+                            let sa = (u16::from(sa_base) * u16::from(cov) + 127) / 255;
+                            blend_premul_pixel(
+                                data,
+                                pw as usize,
+                                px as usize,
+                                py as usize,
+                                [sr, sg, sb, sa as u8],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn blend_premul_pixel(
     data: &mut [u8],
@@ -1080,16 +1299,21 @@ fn blend_premul_pixel(
 /// Converts RGBA8888 pixels to BGRA8888 pixels.
 pub fn rgba_to_bgra_premul(rgba: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; rgba.len()];
-    for (s, d) in rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(out.as_chunks_mut::<4>().0.iter_mut())
-    {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
-        d[3] = s[3];
+    for (s_blk, d_blk) in rgba.chunks(64).zip(out.chunks_mut(64)) {
+        if s_blk.iter().all(|&b| b == 0) {
+            continue;
+        }
+        for (s, d) in s_blk
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(d_blk.as_chunks_mut::<4>().0.iter_mut())
+        {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
     }
     out
 }
@@ -1128,5 +1352,72 @@ mod tests {
         );
         let non_zero = p.pixmap.data().iter().filter(|&&b| b > 0).count();
         assert!(non_zero > 5000);
+    }
+
+    #[test]
+    fn painter_reuses_mask_and_caches_text_pixel_identically() {
+        let mut p = Painter::new(320, 120, 1.0);
+        let theme = ThemeColors::preset("midnight");
+        let shell = RectF::new(10.0, 0.0, 300.0, 96.0);
+        let label = RectF::new(24.0, 16.0, 260.0, 28.0);
+        let wrapped = RectF::new(24.0, 48.0, 260.0, 40.0);
+
+        p.begin_frame(320, 120, 1.0);
+        p.draw_island_shell(shell, Shape::Hanging, 20.0, 12.0, &theme);
+        p.draw_text(
+            label,
+            "12:34 Per 17 Ara",
+            12.0,
+            FontWeight::Bold,
+            Rgba::WHITE,
+            TextAlign::Center,
+        );
+        p.draw_text_wrapped(
+            wrapped,
+            "Dynamic Island wrapped preview text",
+            11.0,
+            FontWeight::Regular,
+            Rgba::WHITE,
+            TextAlign::Left,
+        );
+        let w1 = p.measure_text_width("12:34 Per 17 Ara", 12.0, FontWeight::Bold);
+        let mask_ptr_1 = p.scratch_mask.as_ref().map(|m| m.data().as_ptr());
+        let frame_1 = p.pixmap.data().to_vec();
+
+        p.begin_frame(320, 120, 1.0);
+        p.draw_island_shell(shell, Shape::Hanging, 20.0, 12.0, &theme);
+        p.draw_text(
+            label,
+            "12:34 Per 17 Ara",
+            12.0,
+            FontWeight::Bold,
+            Rgba::WHITE,
+            TextAlign::Center,
+        );
+        p.draw_text_wrapped(
+            wrapped,
+            "Dynamic Island wrapped preview text",
+            11.0,
+            FontWeight::Regular,
+            Rgba::WHITE,
+            TextAlign::Left,
+        );
+        let w2 = p.measure_text_width("12:34 Per 17 Ara", 12.0, FontWeight::Bold);
+        let mask_ptr_2 = p.scratch_mask.as_ref().map(|m| m.data().as_ptr());
+        let frame_2 = p.pixmap.data().to_vec();
+
+        assert!(mask_ptr_1.is_some());
+        assert_eq!(
+            mask_ptr_1, mask_ptr_2,
+            "scratch_mask must be reused without realloc"
+        );
+        assert_eq!(w1, w2);
+        assert!(w1 > 20.0);
+        assert_eq!(
+            frame_1, frame_2,
+            "cached text must render pixel-identically"
+        );
+        assert_eq!(p.text_cache.len(), 2);
+        assert_eq!(p.width_cache.len(), 1);
     }
 }

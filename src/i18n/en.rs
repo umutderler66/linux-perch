@@ -29,8 +29,10 @@ pub fn lookup(key: &str) -> Option<&'static str> {
 
         // Search
         "search.placeholder" => "Search apps, calculate (e.g. 24*7), or type web query…",
+        "search.launcher_placeholder" => "Filter applications…",
         "search.recent" => "Recent",
         "search.apps" => "Applications",
+        "search.all_apps" => "All Applications",
         "search.files" => "Files",
         "search.calc" => "Result",
         "search.web" => "Search the web for",
@@ -126,6 +128,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "ctrl.nightlight" => "Night Light",
         "ctrl.energy" => "Power Saver",
         "ctrl.dnd" => "Do Not Disturb",
+        "ctrl.dock" => "Glass Dock",
         "ctrl.back" => "Back",
         "ctrl.on" => "On",
         "ctrl.off" => "Off",
@@ -161,7 +164,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.dock_enable" => "Glass Dock",
         "set.dock_edge" => "Dock edge",
         "set.dock_floating" => "Floating dock",
-        "set.hide_sysbar" => "Hide system bar",
+        "set.hide_sysbar" => "Hide system bars",
         "set.dock_hide" => "Auto-hide dock",
         "set.version" => "Version",
         "set.developer" => "Developer",

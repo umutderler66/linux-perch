@@ -20,7 +20,7 @@ usage() {
 Usage: $0 [OPTIONS]
 
 Options:
-  --dock        Configure shortcuts/autostart/service to start with Glass Dock enabled
+  --dock        Optional: start shortcuts/autostart/service with Glass Dock enabled (default: off; toggle anytime in Island Settings -> Dock)
   --autostart   Install XDG autostart desktop entry (~/.config/autostart/linux-perch.desktop)
   --systemd     Install and enable systemd --user service (linux-perch.service)
   --run         Launch linux-perch in the background after installation completes
@@ -245,6 +245,7 @@ echo "Installed linux-perch to ${BIN_DIR}/linux-perch"
 if [[ "$WITH_DOCK" -eq 1 ]]; then
     echo "Run now with: ${BIN_DIR}/linux-perch --dock"
 else
+    echo "Glass Dock is off by default (toggle anytime in Island Settings -> Dock, which auto-hides your native desktop bar)."
     echo "Run now with: ${BIN_DIR}/linux-perch"
 fi
 

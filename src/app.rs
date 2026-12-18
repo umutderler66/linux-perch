@@ -32,7 +32,8 @@ use crate::panels::widgets::WidgetsPanel;
 use crate::panels::{Key, Panel, PanelCtx, PanelId, panel_order};
 use crate::platform::desktop::{self, DesktopApp};
 use crate::platform::{
-    DesktopWindowState, DockSurfaceSpec, PlatformHost, PlatformInput, WindowRole, dbus, sysbar,
+    DesktopWindowState, DockSurfaceSpec, PlatformHost, PlatformInput, WindowAction, WindowRole,
+    dbus, sysbar,
 };
 use crate::popups::{PopupKind, PopupManager};
 use crate::ui::hit::{Action, HitRegion, find_hit};
@@ -133,10 +134,12 @@ pub struct App {
     pub desktop_apps: Vec<DesktopApp>,
     pub active_panel: PanelId,
     pub open: bool,
+    pub opened_by_click: bool,
     pub hovered: bool,
     hover_enter_at: Option<Instant>,
     hover_leave_at: Option<Instant>,
     dragging_slider: Option<Action>,
+    last_island_input_rect: Option<RectF>,
     pub desktop_state: DesktopWindowState,
     island_hits: Vec<HitRegion>,
     island_painter: Painter,
@@ -149,7 +152,7 @@ pub struct App {
     last_minute_drawn: i64,
     last_panel_tick: Instant,
     last_screentime_tick: Instant,
-    pending_activate: Option<String>,
+    pending_window_action: Option<WindowAction>,
     taskmgr_active: Arc<AtomicBool>,
     controls_baseline_seen: bool,
     prev_snap: ControlsSnapshot,
@@ -188,10 +191,12 @@ impl App {
             desktop_apps,
             active_panel,
             open: start_settings,
+            opened_by_click: start_settings,
             hovered: false,
             hover_enter_at: None,
             hover_leave_at: None,
             dragging_slider: None,
+            last_island_input_rect: None,
             desktop_state: DesktopWindowState::default(),
             island_hits: Vec::new(),
             island_painter: Painter::new(600, 300, 1.0),
@@ -204,7 +209,7 @@ impl App {
             last_minute_drawn: -1,
             last_panel_tick: now,
             last_screentime_tick: now,
-            pending_activate: None,
+            pending_window_action: None,
             taskmgr_active: Arc::new(AtomicBool::new(false)),
             controls_baseline_seen: false,
             prev_snap: ControlsSnapshot::default(),
@@ -360,11 +365,24 @@ impl App {
         );
     }
 
+    fn sync_spring_targets(&mut self) {
+        let sc = self.current_size_class();
+        let (tw, th) = island_size_dip(&self.cfg.island, sc);
+        self.width_spring.set_target(tw);
+        self.height_spring.set_target(th);
+    }
+
     pub fn set_open(&mut self, next_open: bool) {
         if self.open == next_open {
             return;
         }
         self.open = next_open;
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
+        if !next_open {
+            self.opened_by_click = false;
+            self.dragging_slider = None;
+        }
         let theme = self.cfg.theme_colors();
         let lang = self.cfg.lang();
         let mut ctx = PanelCtx {
@@ -378,12 +396,16 @@ impl App {
         } else {
             self.panels.get_mut(self.active_panel).on_close(&mut ctx);
         }
+        self.sync_spring_targets();
         self.update_taskmgr_flag();
         self.island_dirty = true;
     }
 
     pub fn switch_panel(&mut self, next: PanelId) {
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
         if self.active_panel == next && self.open {
+            self.island_dirty = true;
             return;
         }
         let theme = self.cfg.theme_colors();
@@ -400,8 +422,16 @@ impl App {
         self.active_panel = next;
         self.open = true;
         self.panels.get_mut(self.active_panel).on_open(&mut ctx);
+        self.sync_spring_targets();
         self.update_taskmgr_flag();
         self.island_dirty = true;
+    }
+
+    fn open_panel_from_dock(&mut self, next: PanelId) {
+        self.opened_by_click = true;
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
+        self.switch_panel(next);
     }
 
     pub fn surface_dims_dip(&self) -> (f32, f32) {
@@ -525,7 +555,7 @@ impl App {
                     if let Some(first) = paths.first() {
                         self.panels.tools.set_staged_file(first.clone());
                     }
-                    self.switch_panel(PanelId::Shelf);
+                    self.open_panel_from_dock(PanelId::Shelf);
                 }
                 _ => {}
             }
@@ -623,6 +653,14 @@ impl App {
                         | Action::SettingsToggleHideSystemBar
                         | Action::SettingsSetDockHide(_)
                 ) {
+                    if matches!(other, Action::SettingsToggleDock) && self.cfg.dock.enabled {
+                        self.dock.sync_pins_and_running(
+                            &self.cfg.dock,
+                            &self.desktop_apps,
+                            &self.desktop_state.running_classes,
+                            self.desktop_state.active_app.as_deref(),
+                        );
+                    }
                     self.dock.dirty = true;
                 }
             }
@@ -644,6 +682,34 @@ impl App {
             .on_action(action, &mut ctx)
         {
             self.island_dirty = true;
+        }
+    }
+
+    /// Computes a stable input hit-region in DIPs for the target island state so the X11/Wayland
+    /// input shape does not churn 60x/sec during spring animations and remains easy to hover/click.
+    pub fn target_input_rect_dip(&self, sc: SizeClass, hidden_oled: bool) -> RectF {
+        let (surf_w, surf_h) = self.surface_dims_dip();
+        if self.is_island_hidden_fullscreen() {
+            return RectF::new((surf_w - 160.0) * 0.5, 0.0, 160.0, 8.0);
+        }
+        if hidden_oled {
+            return RectF::new((surf_w - 172.0) * 0.5, 0.0, 172.0, 14.0);
+        }
+        let (tw, th) = island_size_dip(&self.cfg.island, sc);
+        let top_y = match (self.cfg.island.shape, sc) {
+            (_, SizeClass::Slim) | (Shape::Hanging, _) => 0.0,
+            (Shape::Floating, _) => self.cfg.island.top_offset,
+        };
+        if sc == SizeClass::Expanded {
+            let x = ((surf_w - tw) * 0.5 - 6.0).max(0.0);
+            let w = (tw + 12.0).min(surf_w - x);
+            let h = (top_y + th + 8.0).min(surf_h);
+            RectF::new(x, 0.0, w, h)
+        } else {
+            let w = (tw.max(168.0) + 16.0).min(surf_w);
+            let x = ((surf_w - w) * 0.5).max(0.0);
+            let h = (top_y + th + 8.0).max(34.0).min(surf_h);
+            RectF::new(x, 0.0, w, h)
         }
     }
 
@@ -698,19 +764,11 @@ impl App {
             }
         }
 
-        let input_rect = if self.is_island_hidden_fullscreen() {
-            Some(RectF::new((surf_w - 140.0) * 0.5, 0.0, 140.0, 6.0))
-        } else {
-            Some(RectF::new(
-                (rect.x - 4.0).max(0.0),
-                0.0,
-                rect.w + 8.0,
-                (rect.bottom() + 6.0).max(18.0),
-            ))
-        };
+        let input_rect = self.target_input_rect_dip(sc, hidden_oled);
+        self.last_island_input_rect = Some(input_rect);
         let want_kb = self.open && self.panels.get(self.active_panel).wants_keyboard();
         let bgra = self.island_painter.to_bgra_premul();
-        (w_px, h_px, input_rect, want_kb, bgra)
+        (w_px, h_px, Some(input_rect), want_kb, bgra)
     }
 
     fn draw_collapsed_contents(
@@ -841,7 +899,7 @@ impl App {
     }
 
     fn draw_expanded_contents(&mut self, rect: RectF, sh: f32, theme: &ThemeColors, lang: Lang) {
-        if rect.h < 56.0 || rect.w < 260.0 {
+        if rect.h < 42.0 || rect.w < 220.0 {
             return;
         }
         if self.active_panel == PanelId::Settings {
@@ -897,7 +955,7 @@ impl App {
 
         // Panel content area (wait until shell height is large enough to avoid painting past border)
         let content_h = rect.bottom() - rect.y - 54.0;
-        if content_h < 130.0 {
+        if content_h < 108.0 {
             return;
         }
         let content_area = RectF::new(body_x + 4.0, rect.y + 42.0, body_w - 8.0, content_h);
@@ -929,9 +987,17 @@ impl PlatformHost for App {
         match input {
             PlatformInput::PointerEnter { role, x, y } => match role {
                 WindowRole::Island => {
+                    let was_hovered = self.hovered;
                     self.hovered = true;
-                    self.hover_enter_at = Some(Instant::now());
                     self.hover_leave_at = None;
+                    if !self.open {
+                        if self.hover_enter_at.is_none() {
+                            self.hover_enter_at = Some(Instant::now());
+                        }
+                        if !was_hovered {
+                            self.island_dirty = true;
+                        }
+                    }
                     let _ = (x, y);
                 }
                 WindowRole::Dock => {
@@ -941,10 +1007,18 @@ impl PlatformHost for App {
             },
             PlatformInput::PointerLeave { role } => match role {
                 WindowRole::Island => {
+                    let was_hovered = self.hovered;
                     self.hovered = false;
                     self.hover_enter_at = None;
-                    self.hover_leave_at = Some(Instant::now());
                     self.dragging_slider = None;
+                    if self.open {
+                        self.hover_leave_at = Some(Instant::now());
+                    } else {
+                        self.hover_leave_at = None;
+                        if was_hovered {
+                            self.island_dirty = true;
+                        }
+                    }
                 }
                 WindowRole::Dock => {
                     self.dock.hover_pos = None;
@@ -953,6 +1027,15 @@ impl PlatformHost for App {
             },
             PlatformInput::PointerMove { role, x, y } => match role {
                 WindowRole::Island => {
+                    let inside = self.last_island_input_rect.is_none_or(|r| r.contains(x, y));
+                    if inside && !self.hovered {
+                        self.hovered = true;
+                        self.hover_leave_at = None;
+                        if !self.open && self.hover_enter_at.is_none() {
+                            self.hover_enter_at = Some(Instant::now());
+                            self.island_dirty = true;
+                        }
+                    }
                     if let Some(drag) = &self.dragging_slider {
                         let next_act = match drag {
                             Action::MusicSeek(_) => {
@@ -988,7 +1071,11 @@ impl PlatformHost for App {
             PlatformInput::ButtonPress { role, x, y, button } => match role {
                 WindowRole::Island => {
                     if button == 1 {
+                        self.hovered = true;
+                        self.hover_enter_at = None;
+                        self.hover_leave_at = None;
                         if !self.open {
+                            self.opened_by_click = true;
                             self.set_open(true);
                         } else if let Some(hit) = find_hit(&self.island_hits, x, y).cloned() {
                             self.handle_island_action(hit.action, x);
@@ -1002,14 +1089,19 @@ impl PlatformHost for App {
                         && let Some(hit) = find_hit(&self.dock.hits, x, y).cloned()
                     {
                         match hit.action {
-                            Action::DockLauncher | Action::DockSearch => {
-                                self.switch_panel(PanelId::Search);
+                            Action::DockLauncher => {
+                                self.panels.search.open_launcher();
+                                self.open_panel_from_dock(PanelId::Search);
+                            }
+                            Action::DockSearch => {
+                                self.panels.search.open_search();
+                                self.open_panel_from_dock(PanelId::Search);
                             }
                             Action::DockClock => {
-                                self.switch_panel(PanelId::Calendar);
+                                self.open_panel_from_dock(PanelId::Calendar);
                             }
                             Action::DockOpenControls => {
-                                self.switch_panel(PanelId::Controls);
+                                self.open_panel_from_dock(PanelId::Controls);
                             }
                             Action::DockToggleMic => {
                                 self.dock.mic_muted = !self.dock.mic_muted;
@@ -1031,7 +1123,20 @@ impl PlatformHost for App {
                                     && item.running
                                     && let Some(cls) = item.wm_class.clone()
                                 {
-                                    self.pending_activate = Some(cls);
+                                    if item.active {
+                                        self.pending_window_action =
+                                            Some(WindowAction::Minimize(cls));
+                                        if let Some(it) = self.dock.items.get_mut(idx) {
+                                            it.active = false;
+                                        }
+                                    } else {
+                                        self.pending_window_action =
+                                            Some(WindowAction::Activate(cls));
+                                        for (i, it) in self.dock.items.iter_mut().enumerate() {
+                                            it.active = i == idx;
+                                        }
+                                    }
+                                    self.dock.dirty = true;
                                 } else {
                                     self.dock.launch_item(idx);
                                 }
@@ -1092,7 +1197,7 @@ impl PlatformHost for App {
             }
             PlatformInput::DropFiles(paths) => {
                 self.panels.shelf.add_paths(paths);
-                self.switch_panel(PanelId::Shelf);
+                self.open_panel_from_dock(PanelId::Shelf);
             }
             PlatformInput::DesktopState(ws) => {
                 let prev_full = self.desktop_state.has_fullscreen;
@@ -1141,6 +1246,7 @@ impl PlatformHost for App {
             && t0.elapsed() >= Duration::from_millis(u64::from(self.cfg.island.hover_delay_ms))
         {
             self.hover_enter_at = None;
+            self.opened_by_click = false;
             self.set_open(true);
             changed = true;
         }
@@ -1175,10 +1281,7 @@ impl PlatformHost for App {
             changed = true;
         }
 
-        let sc = self.current_size_class();
-        let (tw, th) = island_size_dip(&self.cfg.island, sc);
-        self.width_spring.set_target(tw);
-        self.height_spring.set_target(th);
+        self.sync_spring_targets();
         let w_anim = self.width_spring.step(dt_secs);
         let h_anim = self.height_spring.step(dt_secs);
         if w_anim || h_anim {
@@ -1269,8 +1372,18 @@ impl PlatformHost for App {
         }
     }
 
+    fn take_pending_window_action(&mut self) -> Option<WindowAction> {
+        self.pending_window_action.take()
+    }
+
     fn take_pending_activate(&mut self) -> Option<String> {
-        self.pending_activate.take()
+        match self.pending_window_action.take() {
+            Some(WindowAction::Activate(cls)) => Some(cls),
+            other => {
+                self.pending_window_action = other;
+                None
+            }
+        }
     }
 
     fn is_island_hidden_fullscreen(&self) -> bool {
@@ -1284,5 +1397,163 @@ impl PlatformHost for App {
     fn on_shutdown(&mut self) {
         self.panels.screentime.flush_if_due(true);
         self.panels.notes.flush_if_due(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_open_does_not_bounce_shut_after_prior_leave() {
+        let mut cfg = Config::default();
+        cfg.island.collapse_delay_ms = 0;
+        let (tx, rx) = EventSender::channel();
+        let mut app = App::new(cfg, tx, rx, false);
+
+        // Simulate prior pointer enter & leave while closed
+        app.handle_input(PlatformInput::PointerEnter {
+            role: WindowRole::Island,
+            x: 300.0,
+            y: 12.0,
+        });
+        app.handle_input(PlatformInput::PointerLeave {
+            role: WindowRole::Island,
+        });
+        assert!(!app.hovered);
+
+        // Click collapsed island directly without another PointerEnter
+        app.handle_input(PlatformInput::ButtonPress {
+            role: WindowRole::Island,
+            x: 300.0,
+            y: 12.0,
+            button: 1,
+        });
+        assert!(app.open);
+        assert!(app.opened_by_click);
+
+        for _ in 0..10 {
+            app.tick(0.016);
+        }
+        assert!(app.open, "click-opened island must not bounce shut");
+
+        // Moving pointer away after open closes cleanly once collapse_delay_ms elapses
+        app.handle_input(PlatformInput::PointerLeave {
+            role: WindowRole::Island,
+        });
+        app.tick(0.016);
+        assert!(!app.open);
+    }
+
+    #[test]
+    fn dock_launcher_keeps_island_open_with_cursor_on_dock() {
+        let mut cfg = Config::default();
+        cfg.dock.enabled = true;
+        cfg.island.collapse_delay_ms = 0;
+        let (tx, rx) = EventSender::channel();
+        let mut app = App::new(cfg, tx, rx, false);
+
+        // Leave island earlier so any stale timer bug would trigger
+        app.handle_input(PlatformInput::PointerLeave {
+            role: WindowRole::Island,
+        });
+        let _ = app.render_dock(1.0);
+        let launcher_hit = app
+            .dock
+            .hits
+            .iter()
+            .find(|h| h.action == Action::DockLauncher)
+            .expect("dock launcher hit")
+            .rect;
+
+        app.handle_input(PlatformInput::ButtonPress {
+            role: WindowRole::Dock,
+            x: launcher_hit.cx(),
+            y: launcher_hit.cy(),
+            button: 1,
+        });
+        assert!(app.open);
+        assert_eq!(app.active_panel, PanelId::Search);
+        assert!(!app.hovered);
+
+        for _ in 0..10 {
+            app.tick(0.016);
+        }
+        assert!(
+            app.open,
+            "dock-opened island must remain open while cursor is on dock"
+        );
+    }
+
+    #[test]
+    fn dock_click_minimizes_active_window_and_activates_inactive_window() {
+        let mut cfg = Config::default();
+        cfg.dock.enabled = true;
+        let (tx, rx) = EventSender::channel();
+        let mut app = App::new(cfg, tx, rx, false);
+
+        app.handle_input(PlatformInput::DesktopState(DesktopWindowState {
+            active_app: Some("xterm".into()),
+            has_fullscreen: false,
+            has_maximized: false,
+            running_classes: vec!["xterm".into()],
+        }));
+        let _ = app.render_dock(1.0);
+        let idx = app
+            .dock
+            .items
+            .iter()
+            .position(|it| it.running && it.active)
+            .expect("active running dock item");
+        let hit = app
+            .dock
+            .hits
+            .iter()
+            .find(|h| h.action == Action::DockLaunchApp(idx))
+            .expect("dock app hit")
+            .rect;
+
+        // First click on already-active window -> Minimize
+        app.handle_input(PlatformInput::ButtonPress {
+            role: WindowRole::Dock,
+            x: hit.cx(),
+            y: hit.cy(),
+            button: 1,
+        });
+        assert_eq!(
+            app.take_pending_window_action(),
+            Some(WindowAction::Minimize("xterm".into()))
+        );
+
+        // Second click on now-inactive window -> Activate
+        app.handle_input(PlatformInput::ButtonPress {
+            role: WindowRole::Dock,
+            x: hit.cx(),
+            y: hit.cy(),
+            button: 1,
+        });
+        assert_eq!(
+            app.take_pending_window_action(),
+            Some(WindowAction::Activate("xterm".into()))
+        );
+    }
+
+    #[test]
+    fn target_input_rect_is_stable_while_open_and_generous_when_slim() {
+        let (tx, rx) = EventSender::channel();
+        let mut app = App::new(Config::default(), tx, rx, false);
+
+        let slim_rect = app.target_input_rect_dip(SizeClass::Slim, false);
+        assert!(slim_rect.h >= 34.0);
+
+        app.set_open(true);
+        let (_, _, first_in, _, _) = app.draw_island_frame(1.0, None, None);
+        app.tick(0.016);
+        let (_, _, second_in, _, _) = app.draw_island_frame(1.0, None, None);
+        assert_eq!(
+            first_in, second_in,
+            "input_rect must stay constant across expansion frames"
+        );
+        assert!(first_in.unwrap().h >= app.cfg.island.expanded_h);
     }
 }

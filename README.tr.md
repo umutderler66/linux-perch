@@ -36,9 +36,11 @@
 | **Pano Geçmişi** — `wl-paste`/`xclip`/`xsel` ile 200 öğeye kadar geçmiş, sabitleme, anlık filtreleme.<br>![Pano](docs/screenshots/clipboard.png) | **Bildirimler** — okunmamış sayaç rozeti ve tek tıkla temizleme.<br>![Bildirimler](docs/screenshots/notifications.png) |
 | **Dosya Rafı** — Wayland sürükle-bırak desteği, Kopyala/Taşı geçişi.<br>![Dosya Rafı](docs/screenshots/shelf.png) | **OSD Açılır Haplar** — ses, parlaklık, mikrofon, Caps Lock, pil ve hatırlatıcı bildirimleri.<br>![OSD Popup](docs/screenshots/popup.png) |
 
-### Opsiyonel Glass Dock
+### Opsiyonel Glass Dock (Varsayılan Olarak Kapalı)
 
-`config.toml` içinde `[dock] enabled = true` yapabilir, Ayarlar sekmesinden açabilir veya `--dock` ile başlatabilirsiniz:
+`linux-perch`, mevcut masaüstü barınıza dokunmamak için **Glass Dock kapalı** olarak kurulur ve başlar. İstediğiniz zaman doğrudan Dynamic Island içinden (**Ayarlar → Dock**) tek tıkla açıp kapatabilir, `config.toml` içinde `[dock] enabled = true` yapabilir veya `--dock` bayrağıyla başlatabilirsiniz.
+
+Glass Dock açıldığında `linux-perch` **mevcut masaüstü alt/üst barlarını otomatik olarak gizler** (Ubuntu/GNOME Dock, Dash to Dock, Dash to Panel, kuruluysa Hide Top Bar eklentisi ve XFCE/Cinnamon/MATE/KDE panelleri); Dock'u kapattığınızda veya uygulamadan çıktığınızda **eski barları otomatik olarak geri yükler** (ikisini birlikte görmek isterseniz `--keep-system-bar` kullanabilirsiniz). Dock'taki **Başlat** simgesi kaydırılabilir tam Uygulama Başlatıcısını açar; zaten aktif olan bir uygulama simgesine tıklamak o pencereyi simge durumuna küçültür, tekrar tıklamak öne getirir.
 
 ![Glass Dock](docs/screenshots/dock.png)
 
@@ -58,32 +60,35 @@
 
 ## Kurulum
 
-`./install.sh` gerekli sistem paketlerini (`build-essential`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `xclip`, `scrot`), Rust (`rustup default stable`) kurulumunu ve PATH ayarlarını otomatik olarak yapar:
+`./install.sh` gerekli sistem paketlerini (`build-essential`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `xclip`, `scrot`), Rust (`rustup default stable`) kurulumunu ve PATH ayarlarını otomatik olarak yapar. Glass Dock **varsayılan olarak kapalı** kurulur; dilerseniz ada içindeki **Ayarlar → Dock** bölümünden istediğiniz an açıp kapatabilirsiniz (açıldığında mevcut sistem barını otomatik gizler, kapatıldığında geri yükler):
 
 ```bash
 git clone https://github.com/umutderler66/linux-perch.git
 cd linux-perch
-./install.sh --dock --run             # otomatik bağımlılık kurulumu, derleme, Glass Dock ve hemen başlatma
-./install.sh --dock --autostart --run # açılışta otomatik başlatma + hemen çalıştırma
-./install.sh --dock --systemd         # systemd --user servisi olarak etkinleştirme
+./install.sh --run                    # kur ve Dynamic Island'ı başlat (Glass Dock varsayılan kapalı)
+./install.sh --autostart --run        # açılışta otomatik başlatma + hemen çalıştırma
+./install.sh --systemd                # systemd --user servisi olarak etkinleştirme
 ```
 
 ### Yararlı Komutlar ve Seçenekler
 
 ```bash
 # GitHub'dan güncelleyip yeniden kurma ve hemen başlatma
-cd ~/linux-perch && git pull && ./install.sh --dock --run
+cd ~/linux-perch && git pull && ./install.sh --run
 
-# Açılışta otomatik başlatmayı ekleyip hemen çalıştırma
+# İsteğe bağlı: Glass Dock açık şekilde kurma ve başlatma (mevcut barı otomatik gizler)
+./install.sh --dock --run
+
+# İsteğe bağlı: Açılışta Glass Dock ile otomatik başlatma
 ./install.sh --dock --autostart --run
 
 # Mevcut Ubuntu / masaüstü alt barını gizlemeden deneme
 linux-perch --dock --keep-system-bar
 
-# Gizlenmiş alt barı elle geri açma
+# Gizlenmiş alt/üst barı elle geri açma
 linux-perch --restore-system-bar
 
-# Tamamen kaldırıp eski yerel alt barı geri yükleme
+# Tamamen kaldırıp eski yerel barı geri yükleme
 ./install.sh --uninstall
 ```
 
@@ -92,7 +97,7 @@ linux-perch --restore-system-bar
 ```bash
 sudo apt-get update && sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libwayland-dev curl xclip scrot
 cargo build --release
-./target/release/linux-perch --dock
+./target/release/linux-perch
 ```
 
 ---

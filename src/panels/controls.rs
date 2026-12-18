@@ -1,8 +1,11 @@
 //! Quick Controls tab: asynchronous PipeWire/PulseAudio volume, backlight/XRandR brightness,
 //! Wi-Fi, Bluetooth, Airplane mode, Night Light, Power Saver, and Do Not Disturb.
 
+use std::collections::HashSet;
 use std::fs;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::{Rgba, ThemeColors};
@@ -15,6 +18,9 @@ use crate::platform::desktop::command_exists;
 use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
+use crate::ui::scroll::ScrollState;
+
+const USER_GRACE: Duration = Duration::from_millis(1600);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ControlsSubPage {
@@ -116,10 +122,21 @@ pub struct ControlsPanel {
     pub page: usize,
     pub wifi_scanning: bool,
     pub bt_scanning: bool,
+    pub subpage_scroll: ScrollState,
     vol_track: RectF,
     bright_track: RectF,
-    last_vol_cmd: Instant,
+    pending_vol: Arc<Mutex<Option<(f32, bool)>>>,
+    vol_worker_running: Arc<AtomicBool>,
+    pending_bright: Arc<Mutex<Option<(f32, bool)>>>,
+    bright_worker_running: Arc<AtomicBool>,
+    last_audio_cmd: Instant,
     last_bright_cmd: Instant,
+    last_wifi_cmd: Instant,
+    last_bt_cmd: Instant,
+    last_airplane_cmd: Instant,
+    last_night_cmd: Instant,
+    last_energy_cmd: Instant,
+    last_dnd_cmd: Instant,
 }
 
 impl Default for ControlsPanel {
@@ -137,10 +154,21 @@ impl ControlsPanel {
             page: 0,
             wifi_scanning: false,
             bt_scanning: false,
+            subpage_scroll: ScrollState::default(),
             vol_track: RectF::default(),
             bright_track: RectF::default(),
-            last_vol_cmd: past,
+            pending_vol: Arc::new(Mutex::new(None)),
+            vol_worker_running: Arc::new(AtomicBool::new(false)),
+            pending_bright: Arc::new(Mutex::new(None)),
+            bright_worker_running: Arc::new(AtomicBool::new(false)),
+            last_audio_cmd: past,
             last_bright_cmd: past,
+            last_wifi_cmd: past,
+            last_bt_cmd: past,
+            last_airplane_cmd: past,
+            last_night_cmd: past,
+            last_energy_cmd: past,
+            last_dnd_cmd: past,
         }
     }
 
@@ -174,23 +202,43 @@ impl ControlsPanel {
     }
 
     pub fn apply_snapshot(&mut self, snap: ControlsSnapshot) {
-        self.state.volume = snap.volume;
-        self.state.muted = snap.muted;
+        if self.last_audio_cmd.elapsed() >= USER_GRACE {
+            self.state.volume = snap.volume;
+            self.state.muted = snap.muted;
+        }
         if !snap.sink_label.is_empty() {
             self.state.sink_label = snap.sink_label;
         }
         self.state.mic_muted = snap.mic_muted;
-        self.state.brightness = snap.brightness;
+        if self.last_bright_cmd.elapsed() >= USER_GRACE {
+            self.state.brightness = snap.brightness;
+        }
         self.state.has_brightness = snap.has_brightness;
         self.state.has_sysfs_backlight = snap.has_sysfs_backlight;
         self.state.battery = snap.battery;
-        self.state.wifi_on = snap.wifi_on;
-        self.state.wifi_ssid = snap.wifi_ssid;
-        self.state.bt_on = snap.bt_on;
-        self.state.airplane = snap.airplane;
-        self.state.night_light = snap.night_light;
-        self.state.energy_saver = snap.energy_saver;
-        self.state.dnd = snap.dnd;
+        if self.last_wifi_cmd.elapsed() >= USER_GRACE
+            && self.last_airplane_cmd.elapsed() >= USER_GRACE
+        {
+            self.state.wifi_on = snap.wifi_on;
+            self.state.wifi_ssid = snap.wifi_ssid;
+        }
+        if self.last_bt_cmd.elapsed() >= USER_GRACE
+            && self.last_airplane_cmd.elapsed() >= USER_GRACE
+        {
+            self.state.bt_on = snap.bt_on;
+        }
+        if self.last_airplane_cmd.elapsed() >= USER_GRACE {
+            self.state.airplane = snap.airplane;
+        }
+        if self.last_night_cmd.elapsed() >= USER_GRACE {
+            self.state.night_light = snap.night_light;
+        }
+        if self.last_energy_cmd.elapsed() >= USER_GRACE {
+            self.state.energy_saver = snap.energy_saver;
+        }
+        if self.last_dnd_cmd.elapsed() >= USER_GRACE {
+            self.state.dnd = snap.dnd;
+        }
     }
 
     pub fn spawn_refresh(&self, tx: EventSender) {
@@ -203,6 +251,90 @@ impl ControlsPanel {
                 tx.send(AppEvent::ControlsLoaded(snap));
             })
             .ok();
+    }
+
+    fn queue_volume(&self, vol: f32, unmute: bool) {
+        if let Ok(mut guard) = self.pending_vol.lock() {
+            let prev_unmute = guard.is_some_and(|(_, u)| u);
+            *guard = Some((vol, unmute || prev_unmute));
+        }
+        if self
+            .vol_worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let pending = Arc::clone(&self.pending_vol);
+            let running = Arc::clone(&self.vol_worker_running);
+            std::thread::Builder::new()
+                .name("ctrl-vol".into())
+                .spawn(move || {
+                    loop {
+                        let next = pending.lock().ok().and_then(|mut g| g.take());
+                        let Some((v, need_unmute)) = next else {
+                            running.store(false, Ordering::Release);
+                            if pending.lock().ok().is_some_and(|g| g.is_some())
+                                && running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                continue;
+                            }
+                            break;
+                        };
+                        if need_unmute {
+                            apply_audio_mute_sync(false);
+                        }
+                        apply_audio_volume_sync(v);
+                        std::thread::sleep(Duration::from_millis(45));
+                    }
+                })
+                .ok();
+        }
+    }
+
+    fn queue_brightness(&self, val: f32, has_sysfs: bool) {
+        if let Ok(mut guard) = self.pending_bright.lock() {
+            *guard = Some((val, has_sysfs));
+        }
+        if self
+            .bright_worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let pending = Arc::clone(&self.pending_bright);
+            let running = Arc::clone(&self.bright_worker_running);
+            std::thread::Builder::new()
+                .name("ctrl-bright".into())
+                .spawn(move || {
+                    loop {
+                        let next = pending.lock().ok().and_then(|mut g| g.take());
+                        let Some((v, sysfs)) = next else {
+                            running.store(false, Ordering::Release);
+                            if pending.lock().ok().is_some_and(|g| g.is_some())
+                                && running
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                continue;
+                            }
+                            break;
+                        };
+                        apply_brightness_sync(v, sysfs);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                })
+                .ok();
+        }
     }
 
     pub fn volume_fraction_at(&self, x: f32) -> Option<f32> {
@@ -231,6 +363,11 @@ impl Panel for ControlsPanel {
         self.spawn_refresh(ctx.tx.clone());
     }
 
+    fn on_close(&mut self, _ctx: &mut PanelCtx) {
+        self.subpage = ControlsSubPage::Main;
+        self.subpage_scroll.reset();
+    }
+
     fn draw(
         &mut self,
         p: &mut Painter,
@@ -249,10 +386,17 @@ impl Panel for ControlsPanel {
         let right_x = area.x + left_w + col_gap;
         let right_w = area.right() - right_x - 6.0;
 
+        // Responsive vertical heights so bottom footer & row 2 labels stay inside area at all heights
+        let foot_h = 24.0;
+        let avail_l = (area.h - foot_h - 14.0).max(136.0);
+        let vol_h = (avail_l * 0.58).clamp(80.0, 102.0);
+        let br_h = (avail_l - vol_h).clamp(56.0, 74.0);
+        let card_gap = if area.h < 205.0 { 6.0 } else { 10.0 };
+
         // Volume card
-        let vol_card = RectF::new(area.x, area.y, left_w, 102.0);
+        let vol_card = RectF::new(area.x, area.y, left_w, vol_h);
         p.fill_rounded_rect(vol_card, 14.0, theme.card_bg);
-        let v_circle = RectF::new(vol_card.x + 12.0, vol_card.y + 10.0, 26.0, 26.0);
+        let v_circle = RectF::new(vol_card.x + 12.0, vol_card.y + 8.0, 26.0, 26.0);
         p.fill_rounded_rect(v_circle, 13.0, theme.card_hover);
         icons::draw_icon(
             p,
@@ -266,7 +410,7 @@ impl Panel for ControlsPanel {
         );
         hits.push(HitRegion::new(v_circle, Action::CtrlToggleMute));
         p.draw_text(
-            RectF::new(v_circle.right() + 10.0, vol_card.y + 11.0, 90.0, 22.0),
+            RectF::new(v_circle.right() + 10.0, vol_card.y + 9.0, 90.0, 22.0),
             i18n::t(lang, "ctrl.volume"),
             13.0,
             FontWeight::Bold,
@@ -274,19 +418,19 @@ impl Panel for ControlsPanel {
             TextAlign::Left,
         );
         p.draw_text(
-            RectF::new(vol_card.right() - 56.0, vol_card.y + 12.0, 44.0, 20.0),
+            RectF::new(vol_card.right() - 56.0, vol_card.y + 10.0, 44.0, 20.0),
             &format!("{}%", (self.state.volume * 100.0).round() as u32),
             12.0,
             FontWeight::Medium,
             theme.subtext,
             TextAlign::Right,
         );
-        self.vol_track = RectF::new(
-            vol_card.x + 14.0,
-            vol_card.y + 42.0,
-            vol_card.w - 28.0,
-            16.0,
-        );
+        let vol_track_y = if vol_h < 90.0 {
+            vol_card.y + 38.0
+        } else {
+            vol_card.y + 42.0
+        };
+        self.vol_track = RectF::new(vol_card.x + 14.0, vol_track_y, vol_card.w - 28.0, 16.0);
         p.draw_slider(
             self.vol_track,
             if self.state.muted {
@@ -298,29 +442,35 @@ impl Panel for ControlsPanel {
             theme.card_hover,
         );
         hits.push(HitRegion::new(
-            self.vol_track,
+            RectF::new(
+                self.vol_track.x,
+                self.vol_track.y - 4.0,
+                self.vol_track.w,
+                self.vol_track.h + 8.0,
+            ),
             Action::CtrlSetVolume(self.state.volume),
         ));
 
+        let sink_h = if vol_h < 90.0 { 20.0 } else { 24.0 };
         let sink_pill = RectF::new(
             vol_card.x + 12.0,
-            vol_card.bottom() - 32.0,
+            vol_card.bottom() - sink_h - 6.0,
             vol_card.w - 24.0,
-            24.0,
+            sink_h,
         );
         p.fill_rounded_rect(sink_pill, 10.0, theme.card_hover.scale_alpha(0.7));
         icons::draw_icon(
             p,
             Icon::Audio,
-            RectF::new(sink_pill.x + 8.0, sink_pill.y + 5.0, 14.0, 14.0),
+            RectF::new(sink_pill.x + 8.0, sink_pill.cy() - 7.0, 14.0, 14.0),
             theme.subtext,
         );
         p.draw_text(
             RectF::new(
                 sink_pill.x + 28.0,
-                sink_pill.y + 2.0,
+                sink_pill.y + 1.0,
                 sink_pill.w - 36.0,
-                20.0,
+                sink_pill.h - 2.0,
             ),
             &self.state.sink_label,
             11.0,
@@ -330,69 +480,78 @@ impl Panel for ControlsPanel {
         );
 
         // Brightness card
-        let br_card = RectF::new(area.x, vol_card.bottom() + 10.0, left_w, 74.0);
-        p.fill_rounded_rect(br_card, 14.0, theme.card_bg);
-        let b_circle = RectF::new(br_card.x + 12.0, br_card.y + 10.0, 26.0, 26.0);
-        p.fill_rounded_rect(b_circle, 13.0, theme.card_hover);
-        icons::draw_icon(p, Icon::Sun, b_circle.inset(5.0), theme.text);
-        p.draw_text(
-            RectF::new(b_circle.right() + 10.0, br_card.y + 11.0, 96.0, 22.0),
-            i18n::t(lang, "ctrl.brightness"),
-            13.0,
-            FontWeight::Bold,
-            theme.text,
-            TextAlign::Left,
-        );
-        p.draw_text(
-            RectF::new(br_card.right() - 56.0, br_card.y + 12.0, 44.0, 20.0),
-            &format!("{}%", (self.state.brightness * 100.0).round() as u32),
-            12.0,
-            FontWeight::Medium,
-            theme.subtext,
-            TextAlign::Right,
-        );
-        self.bright_track = RectF::new(
-            br_card.x + 14.0,
-            br_card.bottom() - 26.0,
-            br_card.w - 28.0,
-            16.0,
-        );
-        p.draw_slider(
-            self.bright_track,
-            self.state.brightness,
-            theme.accent,
-            theme.card_hover,
-        );
-        hits.push(HitRegion::new(
-            self.bright_track,
-            Action::CtrlSetBrightness(self.state.brightness),
-        ));
-
-        // Bottom status strip (Battery + Settings gear)
-        let foot_y = br_card.bottom() + 6.0;
-        if let Some(bat) = self.state.battery {
-            icons::draw_icon(
-                p,
-                Icon::Battery,
-                RectF::new(area.x + 6.0, foot_y + 2.0, 18.0, 18.0),
-                if bat.percent <= 20 && !bat.charging {
-                    theme.danger
-                } else {
-                    theme.text
-                },
-            );
+        let br_card = RectF::new(area.x, vol_card.bottom() + card_gap, left_w, br_h);
+        if br_card.bottom() <= area.bottom() + 2.0 {
+            p.fill_rounded_rect(br_card, 14.0, theme.card_bg);
+            let b_circle = RectF::new(br_card.x + 12.0, br_card.y + 8.0, 26.0, 26.0);
+            p.fill_rounded_rect(b_circle, 13.0, theme.card_hover);
+            icons::draw_icon(p, Icon::Sun, b_circle.inset(5.0), theme.text);
             p.draw_text(
-                RectF::new(area.x + 28.0, foot_y + 1.0, 70.0, 20.0),
-                &format!("{}%", bat.percent),
-                12.0,
+                RectF::new(b_circle.right() + 10.0, br_card.y + 9.0, 96.0, 22.0),
+                i18n::t(lang, "ctrl.brightness"),
+                13.0,
                 FontWeight::Bold,
                 theme.text,
                 TextAlign::Left,
             );
+            p.draw_text(
+                RectF::new(br_card.right() - 56.0, br_card.y + 10.0, 44.0, 20.0),
+                &format!("{}%", (self.state.brightness * 100.0).round() as u32),
+                12.0,
+                FontWeight::Medium,
+                theme.subtext,
+                TextAlign::Right,
+            );
+            self.bright_track = RectF::new(
+                br_card.x + 14.0,
+                br_card.bottom() - 22.0,
+                br_card.w - 28.0,
+                16.0,
+            );
+            p.draw_slider(
+                self.bright_track,
+                self.state.brightness,
+                theme.accent,
+                theme.card_hover,
+            );
+            hits.push(HitRegion::new(
+                RectF::new(
+                    self.bright_track.x,
+                    self.bright_track.y - 4.0,
+                    self.bright_track.w,
+                    self.bright_track.h + 8.0,
+                ),
+                Action::CtrlSetBrightness(self.state.brightness),
+            ));
+
+            // Bottom status strip (Battery + Settings gear)
+            let foot_y = br_card.bottom() + 4.0;
+            if foot_y + 22.0 <= area.bottom() + 4.0 {
+                if let Some(bat) = self.state.battery {
+                    icons::draw_icon(
+                        p,
+                        Icon::Battery,
+                        RectF::new(area.x + 6.0, foot_y + 2.0, 18.0, 18.0),
+                        if bat.percent <= 20 && !bat.charging {
+                            theme.danger
+                        } else {
+                            theme.text
+                        },
+                    );
+                    p.draw_text(
+                        RectF::new(area.x + 28.0, foot_y + 1.0, 70.0, 20.0),
+                        &format!("{}%", bat.percent),
+                        12.0,
+                        FontWeight::Bold,
+                        theme.text,
+                        TextAlign::Left,
+                    );
+                }
+                let gear_r = RectF::new(vol_card.right() - 24.0, foot_y, 22.0, 22.0);
+                icons::draw_icon(p, Icon::Settings, gear_r.inset(2.0), theme.subtext);
+                hits.push(HitRegion::new(gear_r, Action::OpenSettings));
+            }
         }
-        let gear_r = RectF::new(vol_card.right() - 24.0, foot_y, 22.0, 22.0);
-        icons::draw_icon(p, Icon::Settings, gear_r.inset(2.0), theme.subtext);
-        hits.push(HitRegion::new(gear_r, Action::OpenSettings));
 
         // Right 3x2 quick toggle tile grid
         let tiles = [
@@ -447,8 +606,8 @@ impl Panel for ControlsPanel {
         let cols = 3usize;
         let t_gap = 10.0;
         let tile_w = (right_w - t_gap * 2.0) / cols as f32;
-        let tile_h = 74.0;
-        let row_gap = 28.0;
+        let row_gap = if area.h < 205.0 { 24.0 } else { 28.0 };
+        let tile_h = ((area.h - row_gap - 22.0) * 0.5).clamp(56.0, 74.0);
 
         for (i, (icon, label, active, toggle_act, sub_act)) in tiles.into_iter().enumerate() {
             let col = i % cols;
@@ -456,6 +615,9 @@ impl Panel for ControlsPanel {
             let tx = right_x + col as f32 * (tile_w + t_gap);
             let ty = area.y + row as f32 * (tile_h + row_gap);
             let box_r = RectF::new(tx, ty, tile_w, tile_h);
+            if box_r.bottom() + 20.0 > area.bottom() + 4.0 {
+                continue;
+            }
 
             p.fill_rounded_rect(
                 box_r,
@@ -517,35 +679,38 @@ impl Panel for ControlsPanel {
     fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
         match action {
             Action::CtrlSetVolume(v) => {
+                let was_muted = self.state.muted;
                 self.state.volume = v.clamp(0.0, 1.0);
                 self.state.muted = false;
-                if self.last_vol_cmd.elapsed() >= Duration::from_millis(60) {
-                    self.last_vol_cmd = Instant::now();
-                    set_audio_volume(self.state.volume);
-                }
+                self.last_audio_cmd = Instant::now();
+                self.queue_volume(self.state.volume, was_muted);
                 true
             }
             Action::CtrlToggleMute => {
                 self.state.muted = !self.state.muted;
+                self.last_audio_cmd = Instant::now();
                 set_audio_mute(self.state.muted);
                 true
             }
             Action::CtrlSetBrightness(v) => {
                 self.state.brightness = v.clamp(0.05, 1.0);
-                if self.last_bright_cmd.elapsed() >= Duration::from_millis(60) {
-                    self.last_bright_cmd = Instant::now();
-                    set_brightness(self.state.brightness, self.state.has_sysfs_backlight);
-                }
+                self.last_bright_cmd = Instant::now();
+                self.queue_brightness(self.state.brightness, self.state.has_sysfs_backlight);
                 true
             }
             Action::CtrlToggleWifi => {
                 self.state.wifi_on = !self.state.wifi_on;
+                if self.state.wifi_on {
+                    self.state.airplane = false;
+                }
+                self.last_wifi_cmd = Instant::now();
                 set_wifi_enabled(self.state.wifi_on);
                 true
             }
             Action::CtrlOpenWifiPage => {
                 self.wifi_scanning = true;
                 self.subpage = ControlsSubPage::Wifi;
+                self.subpage_scroll.reset();
                 let tx = ctx.tx.clone();
                 std::thread::Builder::new()
                     .name("wifi-scan".into())
@@ -560,17 +725,24 @@ impl Panel for ControlsPanel {
                 connect_wifi(ssid);
                 self.state.wifi_ssid = ssid.clone();
                 self.state.wifi_on = true;
+                self.last_wifi_cmd = Instant::now();
                 self.subpage = ControlsSubPage::Main;
+                self.subpage_scroll.reset();
                 true
             }
             Action::CtrlToggleBluetooth => {
                 self.state.bt_on = !self.state.bt_on;
+                if self.state.bt_on {
+                    self.state.airplane = false;
+                }
+                self.last_bt_cmd = Instant::now();
                 set_bluetooth_powered(self.state.bt_on);
                 true
             }
             Action::CtrlOpenBtPage => {
                 self.bt_scanning = true;
                 self.subpage = ControlsSubPage::Bluetooth;
+                self.subpage_scroll.reset();
                 let tx = ctx.tx.clone();
                 std::thread::Builder::new()
                     .name("bt-scan".into())
@@ -582,32 +754,58 @@ impl Panel for ControlsPanel {
                 true
             }
             Action::CtrlConnectBt(mac) => {
-                connect_bt(mac);
+                let already_connected = self
+                    .state
+                    .bt_devices
+                    .iter()
+                    .find(|(m, _, _)| m == mac)
+                    .is_some_and(|(_, _, c)| *c);
+                if already_connected {
+                    disconnect_bt(mac);
+                } else {
+                    connect_bt(mac);
+                }
+                for (m, _, c) in &mut self.state.bt_devices {
+                    if m == mac {
+                        *c = !already_connected;
+                    }
+                }
+                self.last_bt_cmd = Instant::now();
                 self.subpage = ControlsSubPage::Main;
+                self.subpage_scroll.reset();
                 true
             }
             Action::CtrlToggleAirplane => {
                 self.state.airplane = !self.state.airplane;
+                if self.state.airplane {
+                    self.state.wifi_on = false;
+                    self.state.bt_on = false;
+                }
+                self.last_airplane_cmd = Instant::now();
                 set_airplane(self.state.airplane);
                 true
             }
             Action::CtrlToggleNightLight => {
                 self.state.night_light = !self.state.night_light;
+                self.last_night_cmd = Instant::now();
                 set_night_light(self.state.night_light);
                 true
             }
             Action::CtrlToggleEnergySaver => {
                 self.state.energy_saver = !self.state.energy_saver;
+                self.last_energy_cmd = Instant::now();
                 set_power_saver(self.state.energy_saver);
                 true
             }
             Action::CtrlToggleDnd => {
                 self.state.dnd = !self.state.dnd;
+                self.last_dnd_cmd = Instant::now();
                 set_dnd(self.state.dnd);
                 true
             }
             Action::CtrlBackMain => {
                 self.subpage = ControlsSubPage::Main;
+                self.subpage_scroll.reset();
                 true
             }
             _ => false,
@@ -636,6 +834,13 @@ impl Panel for ControlsPanel {
             }
             _ => false,
         }
+    }
+
+    fn on_wheel(&mut self, delta_y: f32) -> bool {
+        if self.subpage != ControlsSubPage::Main {
+            return self.subpage_scroll.scroll_by(delta_y);
+        }
+        false
     }
 }
 
@@ -666,10 +871,18 @@ impl ControlsPanel {
         );
         hits.push(HitRegion::new(back_r, Action::CtrlBackMain));
 
-        let title = match self.subpage {
-            ControlsSubPage::Wifi => i18n::t(lang, "ctrl.wifi"),
-            ControlsSubPage::Bluetooth => i18n::t(lang, "ctrl.bluetooth"),
-            ControlsSubPage::Main => "",
+        let (title, ref_action, scanning) = match self.subpage {
+            ControlsSubPage::Wifi => (
+                i18n::t(lang, "ctrl.wifi"),
+                Action::CtrlOpenWifiPage,
+                self.wifi_scanning,
+            ),
+            ControlsSubPage::Bluetooth => (
+                i18n::t(lang, "ctrl.bluetooth"),
+                Action::CtrlOpenBtPage,
+                self.bt_scanning,
+            ),
+            ControlsSubPage::Main => return,
         };
         p.draw_text(
             RectF::new(back_r.right() + 12.0, area.y + 2.0, 200.0, 22.0),
@@ -680,17 +893,44 @@ impl ControlsPanel {
             TextAlign::Left,
         );
 
-        let mut y = area.y + 38.0;
+        let ref_r = RectF::new(area.right() - 26.0, area.y, 26.0, 26.0);
+        p.fill_rounded_rect(
+            ref_r,
+            8.0,
+            if scanning {
+                theme.accent.scale_alpha(0.26)
+            } else {
+                theme.card_bg
+            },
+        );
+        icons::draw_icon(
+            p,
+            Icon::Refresh,
+            ref_r.inset(5.0),
+            if scanning { theme.accent } else { theme.text },
+        );
+        hits.push(HitRegion::new(ref_r, ref_action));
+
+        let list_top = area.y + 36.0;
+        let list_area = RectF::new(
+            area.x,
+            list_top,
+            area.w,
+            (area.bottom() - list_top).max(0.0),
+        );
+        let stride = 34.0;
+
         match self.subpage {
             ControlsSubPage::Wifi => {
                 if self.state.wifi_networks.is_empty() {
+                    self.subpage_scroll.set_bounds(0.0, list_area.h);
                     let msg = if self.wifi_scanning {
                         i18n::t(lang, "ctrl.scanning")
                     } else {
                         i18n::t(lang, "ctrl.empty")
                     };
                     p.draw_text(
-                        RectF::new(area.x, y + 24.0, area.w, 22.0),
+                        RectF::new(area.x, list_top + 24.0, area.w, 22.0),
                         msg,
                         12.0,
                         FontWeight::Regular,
@@ -699,11 +939,22 @@ impl ControlsPanel {
                     );
                     return;
                 }
-                for (ssid, active) in &self.state.wifi_networks {
-                    if y + 32.0 > area.bottom() {
+                let (first, visible) = self.subpage_scroll.list_window(
+                    self.state.wifi_networks.len(),
+                    stride,
+                    list_area.h,
+                );
+                let row_w = if self.state.wifi_networks.len() > visible {
+                    area.w - 8.0
+                } else {
+                    area.w
+                };
+                let mut y = list_top;
+                for (ssid, active) in self.state.wifi_networks.iter().skip(first).take(visible) {
+                    if y + 30.0 > area.bottom() + 1.0 {
                         break;
                     }
-                    let row = RectF::new(area.x, y, area.w, 30.0);
+                    let row = RectF::new(area.x, y, row_w, 30.0);
                     p.fill_rounded_rect(
                         row,
                         9.0,
@@ -720,7 +971,7 @@ impl ControlsPanel {
                         if *active { theme.accent } else { theme.subtext },
                     );
                     p.draw_text(
-                        RectF::new(row.x + 34.0, row.y + 5.0, row.w - 44.0, 20.0),
+                        RectF::new(row.x + 34.0, row.y + 5.0, (row.w - 44.0).max(40.0), 20.0),
                         ssid,
                         12.0,
                         FontWeight::Medium,
@@ -728,18 +979,20 @@ impl ControlsPanel {
                         TextAlign::Left,
                     );
                     hits.push(HitRegion::new(row, Action::CtrlConnectWifi(ssid.clone())));
-                    y += 34.0;
+                    y += stride;
                 }
+                self.subpage_scroll.draw_bar(p, list_area, theme.text);
             }
             ControlsSubPage::Bluetooth => {
                 if self.state.bt_devices.is_empty() {
+                    self.subpage_scroll.set_bounds(0.0, list_area.h);
                     let msg = if self.bt_scanning {
                         i18n::t(lang, "ctrl.scanning")
                     } else {
                         i18n::t(lang, "ctrl.empty")
                     };
                     p.draw_text(
-                        RectF::new(area.x, y + 24.0, area.w, 22.0),
+                        RectF::new(area.x, list_top + 24.0, area.w, 22.0),
                         msg,
                         12.0,
                         FontWeight::Regular,
@@ -748,11 +1001,23 @@ impl ControlsPanel {
                     );
                     return;
                 }
-                for (mac, name, connected) in &self.state.bt_devices {
-                    if y + 32.0 > area.bottom() {
+                let (first, visible) = self.subpage_scroll.list_window(
+                    self.state.bt_devices.len(),
+                    stride,
+                    list_area.h,
+                );
+                let row_w = if self.state.bt_devices.len() > visible {
+                    area.w - 8.0
+                } else {
+                    area.w
+                };
+                let mut y = list_top;
+                for (mac, name, connected) in self.state.bt_devices.iter().skip(first).take(visible)
+                {
+                    if y + 30.0 > area.bottom() + 1.0 {
                         break;
                     }
-                    let row = RectF::new(area.x, y, area.w, 30.0);
+                    let row = RectF::new(area.x, y, row_w, 30.0);
                     p.fill_rounded_rect(
                         row,
                         9.0,
@@ -773,7 +1038,7 @@ impl ControlsPanel {
                         },
                     );
                     p.draw_text(
-                        RectF::new(row.x + 34.0, row.y + 5.0, row.w - 44.0, 20.0),
+                        RectF::new(row.x + 34.0, row.y + 5.0, (row.w - 44.0).max(40.0), 20.0),
                         name,
                         12.0,
                         FontWeight::Medium,
@@ -781,8 +1046,9 @@ impl ControlsPanel {
                         TextAlign::Left,
                     );
                     hits.push(HitRegion::new(row, Action::CtrlConnectBt(mac.clone())));
-                    y += 34.0;
+                    y += stride;
                 }
+                self.subpage_scroll.draw_bar(p, list_area, theme.text);
             }
             ControlsSubPage::Main => {}
         }
@@ -838,18 +1104,17 @@ pub fn collect_controls_snapshot(
     snap
 }
 
-fn run_detached(prog: &'static str, args: Vec<String>) {
-    std::thread::Builder::new()
-        .name("ctrl-cmd".into())
-        .spawn(move || {
-            let _ = Command::new(prog)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        })
-        .ok();
+fn spawn_bg(name: &'static str, f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().name(name.into()).spawn(f).ok();
+}
+
+fn run_quiet(prog: &str, args: &[&str]) {
+    let _ = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 pub fn read_audio_volume() -> Option<(f32, bool)> {
@@ -937,66 +1202,43 @@ fn read_mic_muted() -> Option<bool> {
     None
 }
 
-pub fn set_audio_volume(vol: f32) {
+fn apply_audio_volume_sync(vol: f32) {
     let v = vol.clamp(0.0, 1.0);
     if command_exists("wpctl") {
-        run_detached(
-            "wpctl",
-            vec![
-                "set-volume".into(),
-                "@DEFAULT_AUDIO_SINK@".into(),
-                format!("{v:.2}"),
-            ],
-        );
+        let arg = format!("{v:.2}");
+        run_quiet("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &arg]);
     } else if command_exists("pactl") {
-        let pct = (v * 100.0).round() as u32;
-        run_detached(
-            "pactl",
-            vec![
-                "set-sink-volume".into(),
-                "@DEFAULT_SINK@".into(),
-                format!("{pct}%"),
-            ],
-        );
+        let pct = format!("{}%", (v * 100.0).round() as u32);
+        run_quiet("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pct]);
     }
+}
+
+fn apply_audio_mute_sync(muted: bool) {
+    let val = if muted { "1" } else { "0" };
+    if command_exists("wpctl") {
+        run_quiet("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", val]);
+    } else if command_exists("pactl") {
+        run_quiet("pactl", &["set-sink-mute", "@DEFAULT_SINK@", val]);
+    }
+}
+
+pub fn set_audio_volume(vol: f32) {
+    spawn_bg("ctrl-vol", move || apply_audio_volume_sync(vol));
 }
 
 pub fn set_audio_mute(muted: bool) {
-    let val = if muted { "1" } else { "0" };
-    if command_exists("wpctl") {
-        run_detached(
-            "wpctl",
-            vec!["set-mute".into(), "@DEFAULT_AUDIO_SINK@".into(), val.into()],
-        );
-    } else if command_exists("pactl") {
-        run_detached(
-            "pactl",
-            vec!["set-sink-mute".into(), "@DEFAULT_SINK@".into(), val.into()],
-        );
-    }
+    spawn_bg("ctrl-mute", move || apply_audio_mute_sync(muted));
 }
 
 pub fn set_mic_mute(muted: bool) {
-    let val = if muted { "1" } else { "0" };
-    if command_exists("wpctl") {
-        run_detached(
-            "wpctl",
-            vec![
-                "set-mute".into(),
-                "@DEFAULT_AUDIO_SOURCE@".into(),
-                val.into(),
-            ],
-        );
-    } else if command_exists("pactl") {
-        run_detached(
-            "pactl",
-            vec![
-                "set-source-mute".into(),
-                "@DEFAULT_SOURCE@".into(),
-                val.into(),
-            ],
-        );
-    }
+    spawn_bg("ctrl-mic", move || {
+        let val = if muted { "1" } else { "0" };
+        if command_exists("wpctl") {
+            run_quiet("wpctl", &["set-mute", "@DEFAULT_AUDIO_SOURCE@", val]);
+        } else if command_exists("pactl") {
+            run_quiet("pactl", &["set-source-mute", "@DEFAULT_SOURCE@", val]);
+        }
+    });
 }
 
 pub fn read_brightness() -> Option<f32> {
@@ -1035,39 +1277,39 @@ fn read_xrandr_brightness() -> Option<f32> {
     Some(1.0)
 }
 
-pub fn set_brightness(val: f32, has_sysfs_backlight: bool) {
+fn apply_brightness_sync(val: f32, has_sysfs_backlight: bool) {
     if has_sysfs_backlight && command_exists("brightnessctl") {
-        let pct = (val.clamp(0.05, 1.0) * 100.0).round() as u32;
-        run_detached("brightnessctl", vec!["set".into(), format!("{pct}%")]);
+        let pct = format!("{}%", (val.clamp(0.05, 1.0) * 100.0).round() as u32);
+        run_quiet("brightnessctl", &["set", &pct]);
         return;
     }
-    if std::env::var_os("DISPLAY").is_some() && command_exists("xrandr") {
-        let gamma_b = val.clamp(0.30, 1.0);
-        std::thread::Builder::new()
-            .name("xrandr-bright".into())
-            .spawn(move || {
-                if let Ok(out) = Command::new("xrandr").arg("--query").output() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    for line in s.lines() {
-                        if let Some((name, rest)) = line.split_once(" connected")
-                            && !rest.is_empty()
-                        {
-                            let _ = Command::new("xrandr")
-                                .args([
-                                    "--output",
-                                    name.trim(),
-                                    "--brightness",
-                                    &format!("{gamma_b:.2}"),
-                                ])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-                        }
-                    }
-                }
-            })
-            .ok();
+    if std::env::var_os("DISPLAY").is_some()
+        && command_exists("xrandr")
+        && let Ok(out) = Command::new("xrandr")
+            .arg("--query")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+    {
+        let gamma_b = format!("{:.2}", val.clamp(0.30, 1.0));
+        let s = String::from_utf8_lossy(&out.stdout);
+        for line in s.lines() {
+            if let Some((name, rest)) = line.split_once(" connected")
+                && !rest.is_empty()
+            {
+                run_quiet(
+                    "xrandr",
+                    &["--output", name.trim(), "--brightness", &gamma_b],
+                );
+            }
+        }
     }
+}
+
+pub fn set_brightness(val: f32, has_sysfs_backlight: bool) {
+    spawn_bg("ctrl-bright", move || {
+        apply_brightness_sync(val, has_sysfs_backlight);
+    });
 }
 
 /// Non-scanning Wi-Fi status check (uses `nmcli dev` instead of slow `nmcli dev wifi list`).
@@ -1106,7 +1348,6 @@ fn read_rfkill_radios() -> Option<(bool, bool)> {
     let entries = fs::read_dir("/sys/class/rfkill").ok()?;
     let mut any_radio = false;
     let mut all_soft_blocked = true;
-    let mut bt_found = false;
     let mut bt_on = false;
 
     for e in entries.flatten() {
@@ -1122,17 +1363,13 @@ fn read_rfkill_radios() -> Option<(bool, bool)> {
         if !blocked {
             all_soft_blocked = false;
         }
-        if ty.trim() == "bluetooth" {
-            bt_found = true;
-            if !blocked {
-                bt_on = true;
-            }
+        if ty.trim() == "bluetooth" && !blocked {
+            bt_on = true;
         }
     }
     if !any_radio {
         return None;
     }
-    let _ = bt_found;
     Some((bt_on, all_soft_blocked))
 }
 
@@ -1171,16 +1408,11 @@ fn read_dnd() -> Option<bool> {
 }
 
 fn set_wifi_enabled(on: bool) {
-    if command_exists("nmcli") {
-        run_detached(
-            "nmcli",
-            vec![
-                "radio".into(),
-                "wifi".into(),
-                if on { "on" } else { "off" }.into(),
-            ],
-        );
-    }
+    spawn_bg("ctrl-wifi", move || {
+        if command_exists("nmcli") {
+            run_quiet("nmcli", &["radio", "wifi", if on { "on" } else { "off" }]);
+        }
+    });
 }
 
 fn list_wifi_networks() -> Vec<(String, bool)> {
@@ -1189,120 +1421,164 @@ fn list_wifi_networks() -> Vec<(String, bool)> {
     }
     let Ok(out) = Command::new("nmcli")
         .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi", "list"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
     else {
         return Vec::new();
     };
-    let mut list = Vec::new();
+    let mut list: Vec<(String, bool)> = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if let Some((act, ssid)) = line.split_once(':')
             && !ssid.is_empty()
         {
-            list.push((ssid.to_string(), act == "yes"));
+            let is_active = act == "yes";
+            if let Some(existing) = list.iter_mut().find(|(s, _)| s == ssid) {
+                if is_active {
+                    existing.1 = true;
+                }
+            } else {
+                list.push((ssid.to_string(), is_active));
+            }
         }
     }
-    list.truncate(6);
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    list.truncate(24);
     list
 }
 
 fn connect_wifi(ssid: &str) {
-    if command_exists("nmcli") {
-        run_detached(
-            "nmcli",
-            vec![
-                "dev".into(),
-                "wifi".into(),
-                "connect".into(),
-                ssid.to_string(),
-            ],
-        );
-    }
+    let target = ssid.to_string();
+    spawn_bg("ctrl-wifi-conn", move || {
+        if command_exists("nmcli") {
+            run_quiet("nmcli", &["dev", "wifi", "connect", &target]);
+        }
+    });
 }
 
 fn set_bluetooth_powered(on: bool) {
-    if command_exists("bluetoothctl") {
-        run_detached(
-            "bluetoothctl",
-            vec!["power".into(), if on { "on" } else { "off" }.into()],
-        );
-    }
+    spawn_bg("ctrl-bt", move || {
+        if command_exists("bluetoothctl") {
+            run_quiet("bluetoothctl", &["power", if on { "on" } else { "off" }]);
+        }
+    });
 }
 
 fn list_bt_devices() -> Vec<(String, String, bool)> {
     if !command_exists("bluetoothctl") {
         return Vec::new();
     }
-    let Ok(out) = Command::new("bluetoothctl").arg("devices").output() else {
+    let connected_macs: HashSet<String> = Command::new("bluetoothctl")
+        .args(["devices", "Connected"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| {
+                    l.strip_prefix("Device ")?
+                        .split_once(' ')
+                        .map(|(m, _)| m.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Ok(out) = Command::new("bluetoothctl")
+        .arg("devices")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout)
+    let mut list: Vec<(String, String, bool)> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
             let rest = line.strip_prefix("Device ")?;
             let (mac, name) = rest.split_once(' ')?;
-            Some((mac.to_string(), name.to_string(), false))
+            let connected = connected_macs.contains(mac);
+            Some((mac.to_string(), name.to_string(), connected))
         })
-        .take(6)
-        .collect()
+        .collect();
+    list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    list.truncate(24);
+    list
 }
 
 fn connect_bt(mac: &str) {
-    if command_exists("bluetoothctl") {
-        run_detached("bluetoothctl", vec!["connect".into(), mac.to_string()]);
-    }
+    let target = mac.to_string();
+    spawn_bg("ctrl-bt-conn", move || {
+        if command_exists("bluetoothctl") {
+            run_quiet("bluetoothctl", &["connect", &target]);
+        }
+    });
+}
+
+fn disconnect_bt(mac: &str) {
+    let target = mac.to_string();
+    spawn_bg("ctrl-bt-disc", move || {
+        if command_exists("bluetoothctl") {
+            run_quiet("bluetoothctl", &["disconnect", &target]);
+        }
+    });
 }
 
 fn set_airplane(on: bool) {
-    if command_exists("rfkill") {
-        run_detached(
-            "rfkill",
-            vec![if on { "block" } else { "unblock" }.into(), "all".into()],
-        );
-    }
+    spawn_bg("ctrl-airplane", move || {
+        if command_exists("rfkill") {
+            run_quiet("rfkill", &[if on { "block" } else { "unblock" }, "all"]);
+        }
+    });
 }
 
 fn set_night_light(on: bool) {
-    if command_exists("gsettings") {
-        run_detached(
-            "gsettings",
-            vec![
-                "set".into(),
-                "org.gnome.settings-daemon.plugins.color".into(),
-                "night-light-enabled".into(),
-                if on { "true" } else { "false" }.into(),
-            ],
-        );
-    } else if command_exists("redshift") {
-        if on {
-            run_detached("redshift", vec!["-O".into(), "4200".into()]);
-        } else {
-            run_detached("redshift", vec!["-x".into()]);
+    spawn_bg("ctrl-night", move || {
+        if command_exists("gsettings") {
+            run_quiet(
+                "gsettings",
+                &[
+                    "set",
+                    "org.gnome.settings-daemon.plugins.color",
+                    "night-light-enabled",
+                    if on { "true" } else { "false" },
+                ],
+            );
+        } else if command_exists("redshift") {
+            if on {
+                run_quiet("redshift", &["-O", "4200"]);
+            } else {
+                run_quiet("redshift", &["-x"]);
+            }
         }
-    }
+    });
 }
 
 fn set_power_saver(on: bool) {
-    if command_exists("powerprofilesctl") {
-        run_detached(
-            "powerprofilesctl",
-            vec![
-                "set".into(),
-                if on { "power-saver" } else { "balanced" }.into(),
-            ],
-        );
-    }
+    spawn_bg("ctrl-power", move || {
+        if command_exists("powerprofilesctl") {
+            run_quiet(
+                "powerprofilesctl",
+                &["set", if on { "power-saver" } else { "balanced" }],
+            );
+        }
+    });
 }
 
 fn set_dnd(on: bool) {
-    if command_exists("gsettings") {
-        run_detached(
-            "gsettings",
-            vec![
-                "set".into(),
-                "org.gnome.desktop.notifications".into(),
-                "show-banners".into(),
-                if on { "false" } else { "true" }.into(),
-            ],
-        );
-    }
+    spawn_bg("ctrl-dnd", move || {
+        if command_exists("gsettings") {
+            run_quiet(
+                "gsettings",
+                &[
+                    "set",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                    if on { "false" } else { "true" },
+                ],
+            );
+        }
+    });
 }

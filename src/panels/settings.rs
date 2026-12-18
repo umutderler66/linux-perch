@@ -143,7 +143,7 @@ impl Panel for SettingsPanel {
             Action::SettingsToggleAutostart => {
                 ctx.cfg.general.autostart = !ctx.cfg.general.autostart;
                 if ctx.cfg.general.autostart {
-                    let _ = desktop::install_autostart_with_dock(ctx.cfg.dock.enabled);
+                    let _ = desktop::install_autostart();
                 } else {
                     let _ = desktop::uninstall_autostart();
                 }
@@ -345,15 +345,30 @@ fn draw_general(
     hits.push(HitRegion::new(auto_r, Action::SettingsToggleAutostart));
 
     let lyr_r = RectF::new(inner.x, inner.y + 108.0, inner.w, 30.0);
-    draw_toggle_row(
-        p,
-        lyr_r,
-        "LRCLIB Synced Lyrics",
-        snap.synced_lyrics,
-        theme,
-        lang,
-    );
-    hits.push(HitRegion::new(lyr_r, Action::SettingsToggleSyncedLyrics));
+    if lyr_r.bottom() <= inner.bottom() + 2.0 {
+        draw_toggle_row(
+            p,
+            lyr_r,
+            "LRCLIB Synced Lyrics",
+            snap.synced_lyrics,
+            theme,
+            lang,
+        );
+        hits.push(HitRegion::new(lyr_r, Action::SettingsToggleSyncedLyrics));
+    }
+
+    let dock_r = RectF::new(inner.x, inner.y + 148.0, inner.w, 30.0);
+    if dock_r.bottom() <= inner.bottom() + 2.0 {
+        draw_toggle_row(
+            p,
+            dock_r,
+            i18n::t(lang, "set.dock_enable"),
+            snap.dock_enabled,
+            theme,
+            lang,
+        );
+        hits.push(HitRegion::new(dock_r, Action::SettingsToggleDock));
+    }
 }
 
 fn draw_appearance(
@@ -416,6 +431,9 @@ fn draw_appearance(
             84.0,
             21.0,
         );
+        if r.bottom() > inner.bottom() + 2.0 {
+            continue;
+        }
         let active = snap.theme_preset.eq_ignore_ascii_case(preset);
         draw_pill_btn(p, r, preset, active, 10.0, theme);
         hits.push(HitRegion::new(
@@ -424,46 +442,50 @@ fn draw_appearance(
         ));
     }
 
-    p.draw_text(
-        RectF::new(inner.x, inner.y + 122.0, 180.0, 16.0),
-        i18n::t(lang, "set.idle"),
-        10.5,
-        FontWeight::SemiBold,
-        theme.subtext,
-        TextAlign::Left,
-    );
-    for (i, (m, lbl)) in [
-        (IdleMode::Clock, "Clock"),
-        (IdleMode::Line, "Line"),
-        (IdleMode::Pill, "Pill"),
-        (IdleMode::Hidden, "Hidden"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = RectF::new(inner.x + i as f32 * 82.0, inner.y + 140.0, 76.0, 20.0);
-        draw_pill_btn(p, r, lbl, snap.idle == m, 10.0, theme);
-        hits.push(HitRegion::new(r, Action::SettingsSetIdle(m)));
+    if inner.y + 160.0 <= inner.bottom() + 2.0 {
+        p.draw_text(
+            RectF::new(inner.x, inner.y + 122.0, 180.0, 16.0),
+            i18n::t(lang, "set.idle"),
+            10.5,
+            FontWeight::SemiBold,
+            theme.subtext,
+            TextAlign::Left,
+        );
+        for (i, (m, lbl)) in [
+            (IdleMode::Clock, "Clock"),
+            (IdleMode::Line, "Line"),
+            (IdleMode::Pill, "Pill"),
+            (IdleMode::Hidden, "Hidden"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = RectF::new(inner.x + i as f32 * 82.0, inner.y + 140.0, 76.0, 20.0);
+            draw_pill_btn(p, r, lbl, snap.idle == m, 10.0, theme);
+            hits.push(HitRegion::new(r, Action::SettingsSetIdle(m)));
+        }
     }
 
-    p.draw_text(
-        RectF::new(inner.x, inner.y + 166.0, 90.0, 20.0),
-        i18n::t(lang, "set.opacity"),
-        10.5,
-        FontWeight::SemiBold,
-        theme.subtext,
-        TextAlign::Left,
-    );
-    for (i, pct) in [60.0f32, 80.0, 90.0, 100.0].into_iter().enumerate() {
-        let r = RectF::new(
-            inner.x + 92.0 + i as f32 * 56.0,
-            inner.y + 166.0,
-            50.0,
-            20.0,
+    if inner.y + 186.0 <= inner.bottom() + 2.0 {
+        p.draw_text(
+            RectF::new(inner.x, inner.y + 166.0, 90.0, 20.0),
+            i18n::t(lang, "set.opacity"),
+            10.5,
+            FontWeight::SemiBold,
+            theme.subtext,
+            TextAlign::Left,
         );
-        let active = snap.opacity.is_some_and(|o| (o - pct).abs() < 2.0);
-        draw_pill_btn(p, r, &format!("{pct:.0}%"), active, 10.0, theme);
-        hits.push(HitRegion::new(r, Action::SettingsSetOpacity(pct)));
+        for (i, pct) in [60.0f32, 80.0, 90.0, 100.0].into_iter().enumerate() {
+            let r = RectF::new(
+                inner.x + 92.0 + i as f32 * 56.0,
+                inner.y + 166.0,
+                50.0,
+                20.0,
+            );
+            let active = snap.opacity.is_some_and(|o| (o - pct).abs() < 2.0);
+            draw_pill_btn(p, r, &format!("{pct:.0}%"), active, 10.0, theme);
+            hits.push(HitRegion::new(r, Action::SettingsSetOpacity(pct)));
+        }
     }
 }
 
@@ -483,6 +505,9 @@ fn draw_tabs_note(
             116.0,
             28.0,
         );
+        if r.bottom() > inner.bottom() + 2.0 {
+            continue;
+        }
         let enabled = snap.enabled_panels.iter().any(|n| n == id.config_name());
         p.fill_rounded_rect(
             r,
@@ -516,7 +541,8 @@ fn draw_dock(
     snap: &SettingsSnapshot,
     hits: &mut Vec<HitRegion>,
 ) {
-    let toggle_r = RectF::new(inner.x, inner.y, 174.0, 28.0);
+    let half_w = ((inner.w - 8.0) * 0.5).max(120.0);
+    let toggle_r = RectF::new(inner.x, inner.y, half_w, 28.0);
     draw_toggle_row(
         p,
         toggle_r,
@@ -527,7 +553,12 @@ fn draw_dock(
     );
     hits.push(HitRegion::new(toggle_r, Action::SettingsToggleDock));
 
-    let float_r = RectF::new(toggle_r.right() + 8.0, inner.y, 192.0, 28.0);
+    let float_r = RectF::new(
+        toggle_r.right() + 8.0,
+        inner.y,
+        (inner.w - half_w - 8.0).max(120.0),
+        28.0,
+    );
     draw_toggle_row(
         p,
         float_r,
@@ -552,47 +583,51 @@ fn draw_dock(
         Action::SettingsToggleHideSystemBar,
     ));
 
-    p.draw_text(
-        RectF::new(inner.x, inner.y + 72.0, inner.w, 16.0),
-        i18n::t(lang, "set.dock_edge"),
-        11.0,
-        FontWeight::SemiBold,
-        theme.subtext,
-        TextAlign::Left,
-    );
-    for (i, (edge, lbl)) in [
-        (DockEdge::Bottom, "Bottom"),
-        (DockEdge::Top, "Top"),
-        (DockEdge::Left, "Left"),
-        (DockEdge::Right, "Right"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = RectF::new(inner.x + i as f32 * 86.0, inner.y + 92.0, 78.0, 24.0);
-        draw_pill_btn(p, r, lbl, snap.dock_edge == edge, 10.5, theme);
-        hits.push(HitRegion::new(r, Action::SettingsSetDockEdge(edge)));
+    if inner.y + 116.0 <= inner.bottom() + 2.0 {
+        p.draw_text(
+            RectF::new(inner.x, inner.y + 72.0, inner.w, 16.0),
+            i18n::t(lang, "set.dock_edge"),
+            11.0,
+            FontWeight::SemiBold,
+            theme.subtext,
+            TextAlign::Left,
+        );
+        for (i, (edge, lbl)) in [
+            (DockEdge::Bottom, "Bottom"),
+            (DockEdge::Top, "Top"),
+            (DockEdge::Left, "Left"),
+            (DockEdge::Right, "Right"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = RectF::new(inner.x + i as f32 * 86.0, inner.y + 92.0, 78.0, 24.0);
+            draw_pill_btn(p, r, lbl, snap.dock_edge == edge, 10.5, theme);
+            hits.push(HitRegion::new(r, Action::SettingsSetDockEdge(edge)));
+        }
     }
 
-    p.draw_text(
-        RectF::new(inner.x, inner.y + 126.0, inner.w, 16.0),
-        i18n::t(lang, "set.dock_hide"),
-        11.0,
-        FontWeight::SemiBold,
-        theme.subtext,
-        TextAlign::Left,
-    );
-    for (i, (hide_m, lbl)) in [
-        (DockHide::Never, "Never"),
-        (DockHide::OnMaximize, "On Max"),
-        (DockHide::Auto, "Auto"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = RectF::new(inner.x + i as f32 * 102.0, inner.y + 146.0, 94.0, 24.0);
-        draw_pill_btn(p, r, lbl, snap.dock_hide == hide_m, 10.5, theme);
-        hits.push(HitRegion::new(r, Action::SettingsSetDockHide(hide_m)));
+    if inner.y + 170.0 <= inner.bottom() + 2.0 {
+        p.draw_text(
+            RectF::new(inner.x, inner.y + 126.0, inner.w, 16.0),
+            i18n::t(lang, "set.dock_hide"),
+            11.0,
+            FontWeight::SemiBold,
+            theme.subtext,
+            TextAlign::Left,
+        );
+        for (i, (hide_m, lbl)) in [
+            (DockHide::Never, "Never"),
+            (DockHide::OnMaximize, "On Max"),
+            (DockHide::Auto, "Auto"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = RectF::new(inner.x + i as f32 * 102.0, inner.y + 146.0, 94.0, 24.0);
+            draw_pill_btn(p, r, lbl, snap.dock_hide == hide_m, 10.5, theme);
+            hits.push(HitRegion::new(r, Action::SettingsSetDockHide(hide_m)));
+        }
     }
 }
 
@@ -635,40 +670,46 @@ fn draw_about(
         theme.text,
         TextAlign::Left,
     );
-    p.draw_text(
-        RectF::new(inner.x, inner.y + 92.0, inner.w, 16.0),
-        i18n::t(lang, "set.data_dir"),
-        11.0,
-        FontWeight::SemiBold,
-        theme.accent,
-        TextAlign::Left,
-    );
-    p.draw_text(
-        RectF::new(inner.x, inner.y + 110.0, inner.w, 18.0),
-        &config::config_path().display().to_string(),
-        10.5,
-        FontWeight::Regular,
-        theme.subtext,
-        TextAlign::Left,
-    );
-    p.draw_text(
-        RectF::new(inner.x, inner.y + 136.0, inner.w, 18.0),
-        "MIT License • Inspired by Rover1218/PixelPerch",
-        10.5,
-        FontWeight::Regular,
-        theme.subtext,
-        TextAlign::Left,
-    );
+    if inner.y + 128.0 <= inner.bottom() + 2.0 {
+        p.draw_text(
+            RectF::new(inner.x, inner.y + 92.0, inner.w, 16.0),
+            i18n::t(lang, "set.data_dir"),
+            11.0,
+            FontWeight::SemiBold,
+            theme.accent,
+            TextAlign::Left,
+        );
+        p.draw_text(
+            RectF::new(inner.x, inner.y + 110.0, inner.w, 18.0),
+            &config::config_path().display().to_string(),
+            10.5,
+            FontWeight::Regular,
+            theme.subtext,
+            TextAlign::Left,
+        );
+    }
+    if inner.y + 154.0 <= inner.bottom() + 2.0 {
+        p.draw_text(
+            RectF::new(inner.x, inner.y + 136.0, inner.w, 18.0),
+            "MIT License • Inspired by Rover1218/PixelPerch",
+            10.5,
+            FontWeight::Regular,
+            theme.subtext,
+            TextAlign::Left,
+        );
+    }
     let report_r = RectF::new(inner.x, inner.y + 162.0, 126.0, 26.0);
-    draw_pill_btn(
-        p,
-        report_r,
-        i18n::t(lang, "set.report_issue"),
-        true,
-        11.0,
-        theme,
-    );
-    hits.push(HitRegion::new(report_r, Action::SettingsReportIssue));
+    if report_r.bottom() <= inner.bottom() + 2.0 {
+        draw_pill_btn(
+            p,
+            report_r,
+            i18n::t(lang, "set.report_issue"),
+            true,
+            11.0,
+            theme,
+        );
+        hits.push(HitRegion::new(report_r, Action::SettingsReportIssue));
+    }
 }
 
 #[cfg(test)]
@@ -696,6 +737,38 @@ mod tests {
                 .find(|h| h.action == Action::SettingsReportIssue)
                 .expect("expected SettingsReportIssue hit region");
             assert!(hit.rect.bottom() <= area.bottom());
+        }
+    }
+
+    #[test]
+    fn dock_and_general_settings_hits_stay_within_bounds() {
+        let theme = ThemeColors::preset("midnight");
+        let area = RectF::new(16.0, 42.0, 520.0, 220.0);
+        for section in 0..=4 {
+            let mut panel = SettingsPanel {
+                section,
+                ..SettingsPanel::default()
+            };
+            let mut p = Painter::new(560, 280, 1.0);
+            let mut hits = Vec::new();
+            panel.draw(&mut p, area, &theme, Lang::Tr, &mut hits);
+            for h in &hits {
+                assert!(
+                    h.rect.x >= area.x
+                        && h.rect.right() <= area.right()
+                        && h.rect.y >= area.y
+                        && h.rect.bottom() <= area.bottom(),
+                    "section {section} hit {:?} out of bounds {:?}",
+                    h.action,
+                    h.rect
+                );
+            }
+            if section == 0 || section == 3 {
+                assert!(
+                    hits.iter().any(|h| h.action == Action::SettingsToggleDock),
+                    "section {section} should expose SettingsToggleDock"
+                );
+            }
         }
     }
 }

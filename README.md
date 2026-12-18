@@ -36,9 +36,11 @@
 | **Clipboard History** — up to 200 items via `wl-paste`/`xclip`/`xsel`, pin/unpin, instant search filter.<br>![Clipboard](docs/screenshots/clipboard.png) | **Notifications** — unified feed with unread badge count on the collapsed pill.<br>![Notifications](docs/screenshots/notifications.png) |
 | **File Shelf** — drag-and-drop paths via Wayland `wl_data_device`, Copy/Move mode toggle.<br>![File Shelf](docs/screenshots/shelf.png) | **OSD Popups** — compact volume, brightness, mic, Caps Lock, battery, and reminder pills.<br>![OSD Popup](docs/screenshots/popup.png) |
 
-### Optional Glass Dock
+### Optional Glass Dock (Off by Default)
 
-Enable `[dock] enabled = true` in `config.toml`, toggle it inside Settings, or launch with `--dock`:
+`linux-perch` installs and starts with **Glass Dock off by default** so your existing desktop bar stays untouched. Toggle Glass Dock **ON / OFF anytime** directly inside the Island (**Settings → Dock**), set `[dock] enabled = true` in `config.toml`, or launch with `--dock`.
+
+When Glass Dock is enabled, `linux-perch` **automatically hides your native desktop bar(s)** (Ubuntu/GNOME Dock, Dash to Dock, Dash to Panel, optional Hide Top Bar extension, and XFCE/Cinnamon/MATE/KDE panels) and **automatically restores them** the moment you toggle Glass Dock off or exit `linux-perch` (pass `--keep-system-bar` to keep both visible). Click the **Start** grid icon on the dock for the scrollable full Applications launcher, or click an already-active running app icon to minimize it (click again to restore).
 
 ![Glass Dock](docs/screenshots/dock.png)
 
@@ -60,23 +62,26 @@ Enable `[dock] enabled = true` in `config.toml`, toggle it inside Settings, or l
 
 ### Automatic One-Command Install
 
-`./install.sh` automatically installs required system packages (`apt`, `dnf`, `pacman`, `zypper`), sets up Rust (`rustup default stable`) if missing, builds the release binary, installs `~/.local/bin/linux-perch` + `.desktop` entry, and adds `~/.local/bin` to your shell `PATH`:
+`./install.sh` automatically installs required system packages (`apt`, `dnf`, `pacman`, `zypper`), sets up Rust (`rustup default stable`) if missing, builds the release binary, installs `~/.local/bin/linux-perch` + `.desktop` entry, and adds `~/.local/bin` to your shell `PATH`. Glass Dock starts **off by default** and can be toggled on anytime from **Settings → Dock** (which automatically hides your native desktop bar and restores it when turned off):
 
 ```bash
 git clone https://github.com/umutderler66/linux-perch.git
 cd linux-perch
-./install.sh --dock --run             # install, enable Glass Dock, and launch immediately
-./install.sh --dock --autostart --run # install, autostart on login, and launch immediately
-./install.sh --dock --systemd         # or install/enable as a systemd --user service
+./install.sh --run                    # install and launch Dynamic Island (Glass Dock off by default)
+./install.sh --autostart --run        # install, autostart on login, and launch immediately
+./install.sh --systemd                # or install/enable as a systemd --user service
 ```
 
 ### Common Commands & Useful Options
 
 ```bash
-# Update from GitHub, rebuild, and restart with Glass Dock
-cd ~/linux-perch && git pull && ./install.sh --dock --run
+# Update from GitHub, rebuild, and restart
+cd ~/linux-perch && git pull && ./install.sh --run
 
-# Enable automatic startup on login and launch immediately
+# Optional: install and start with Glass Dock enabled immediately (auto-hides native bar)
+./install.sh --dock --run
+
+# Optional: autostart on login with Glass Dock enabled
 ./install.sh --dock --autostart --run
 
 # Try Glass Dock without hiding your native Ubuntu/desktop dock/panel
@@ -94,7 +99,7 @@ linux-perch --restore-system-bar
 ```bash
 sudo apt-get update && sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libwayland-dev curl xclip scrot
 cargo build --release
-./target/release/linux-perch --dock
+./target/release/linux-perch
 ```
 
 ---

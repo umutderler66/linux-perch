@@ -136,6 +136,12 @@ pub struct DockSurfaceSpec {
     pub auto_hide: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowAction {
+    Activate(String),
+    Minimize(String),
+}
+
 pub trait PlatformHost {
     fn handle_input(&mut self, input: PlatformInput);
     fn tick(&mut self, dt_secs: f32) -> bool;
@@ -151,6 +157,10 @@ pub trait PlatformHost {
 
     fn dock_visible(&self) -> bool {
         true
+    }
+
+    fn take_pending_window_action(&mut self) -> Option<WindowAction> {
+        self.take_pending_activate().map(WindowAction::Activate)
     }
 
     fn take_pending_activate(&mut self) -> Option<String> {

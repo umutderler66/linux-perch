@@ -264,4 +264,201 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(panel_order(&names), vec![PanelId::Music, PanelId::Controls]);
     }
+
+    #[test]
+    fn audited_panels_keep_hit_regions_in_bounds_and_idle_tick_none() {
+        use crate::panels::ai::AiPanel;
+        use crate::panels::calendar::CalendarPanel;
+        use crate::panels::clipboard::ClipboardPanel;
+        use crate::panels::controls::{ControlsPanel, ControlsSubPage};
+        use crate::panels::music::MusicPanel;
+        use crate::panels::notes::NotesPanel;
+        use crate::panels::notifications::NotificationsPanel;
+        use crate::panels::screentime::ScreenTimePanel;
+        use crate::panels::shelf::ShelfPanel;
+        use crate::panels::taskmgr::TaskMgrPanel;
+        use crate::panels::todo::{TodoItem, TodoPanel};
+        use crate::panels::tools::ToolsPanel;
+        use crate::panels::wallpapers::WallpapersPanel;
+        use crate::panels::widgets::WidgetsPanel;
+
+        let cfg = Config::default();
+        let theme = ThemeColors::preset("midnight");
+        let mut music = MusicPanel::new();
+        assert_eq!(music.tick_ms(), None);
+        music.set_demo_state("Track", "Artist", "Album");
+        music.state.playing = false;
+        assert_eq!(music.tick_ms(), None);
+
+        let mut cal = CalendarPanel::new();
+        // August 2026 has 6 rows (starts Saturday, 31 days)
+        cal.year = 2026;
+        cal.month = 8;
+        cal.selected_day = 31;
+        cal.set_demo_data();
+        cal.year = 2026;
+        cal.month = 8;
+
+        let mut todo = TodoPanel::new();
+        todo.items = (0..8)
+            .map(|i| TodoItem {
+                title: format!("Görev {i}"),
+                due_date: Some("2026-12-20".into()),
+                done: i >= 6,
+            })
+            .collect();
+        todo.show_done = true;
+
+        let mut notes = NotesPanel::new();
+        notes.editor.set_text("Satır 1\nSatır 2\nSatır 3");
+        assert!(!notes.holds_open());
+
+        let mut widgets = WidgetsPanel::new();
+        widgets.set_demo_data();
+        widgets.timer_running = false;
+        assert_eq!(widgets.tick_ms(), None);
+
+        let mut ctrl = ControlsPanel::new();
+        ctrl.set_demo_data();
+
+        let mut clip = ClipboardPanel::new();
+        clip.set_demo_data();
+
+        let mut notif = NotificationsPanel::new();
+        notif.set_demo_data();
+
+        let mut shelf = ShelfPanel::new();
+        shelf.set_demo_data();
+
+        let mut tm = TaskMgrPanel::new();
+        tm.set_demo_data();
+
+        let mut st = ScreenTimePanel::new();
+        st.record_seconds("firefox", 1200);
+        st.record_seconds("kitty", 600);
+
+        let mut panels: Vec<Box<dyn Panel>> = vec![
+            Box::new(music),
+            Box::new(AiPanel::new(cfg.ai.providers.clone())),
+            Box::new(cal),
+            Box::new(todo),
+            Box::new(notes),
+            Box::new(widgets),
+            Box::new(WallpapersPanel::new()),
+            Box::new(ToolsPanel::default()),
+            Box::new(shelf),
+            Box::new(tm),
+            Box::new(st),
+            Box::new(clip),
+            Box::new(notif),
+            Box::new(ctrl),
+        ];
+
+        for (w, h) in [(524.0, 220.0), (464.0, 186.0), (524.0, 110.0)] {
+            let area = RectF::new(16.0, 42.0, w, h);
+            let mut painter = Painter::new(600, 300, 1.0);
+            for lang in [Lang::En, Lang::Tr] {
+                for panel in &mut panels {
+                    assert_eq!(
+                        panel.tick_ms(),
+                        None,
+                        "idle panel {:?} should not request redraw ticks",
+                        panel.id()
+                    );
+                    let mut hits = Vec::new();
+                    panel.draw(&mut painter, area, &theme, lang, &mut hits);
+                    assert!(
+                        !hits.is_empty(),
+                        "panel {:?} emitted no interactive hit regions",
+                        panel.id()
+                    );
+                    for hit in &hits {
+                        assert!(
+                            hit.rect.w >= 14.0 && hit.rect.h >= 14.0,
+                            "tiny hit {:?} on {:?}: {:?}",
+                            hit.action,
+                            panel.id(),
+                            hit.rect
+                        );
+                        assert!(
+                            hit.rect.x >= area.x - 4.0
+                                && hit.rect.y >= area.y - 5.0
+                                && hit.rect.right() <= area.right() + 4.0
+                                && hit.rect.bottom() <= area.bottom() + 6.0,
+                            "clipped hit {:?} on {:?} ({w}x{h}): {:?} outside {:?}",
+                            hit.action,
+                            panel.id(),
+                            hit.rect,
+                            area
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify Controls subpages emit Back + Refresh + list hits inside bounds
+        let mut ctrl_sub = ControlsPanel::new();
+        ctrl_sub.set_demo_data();
+        let area = RectF::new(16.0, 42.0, 524.0, 220.0);
+        let mut painter = Painter::new(600, 300, 1.0);
+        for sub in [ControlsSubPage::Wifi, ControlsSubPage::Bluetooth] {
+            ctrl_sub.subpage = sub;
+            let mut hits = Vec::new();
+            ctrl_sub.draw(&mut painter, area, &theme, Lang::Tr, &mut hits);
+            assert!(hits.iter().any(|h| h.action == Action::CtrlBackMain));
+            for hit in &hits {
+                assert!(
+                    hit.rect.x >= area.x - 2.0
+                        && hit.rect.y >= area.y - 2.0
+                        && hit.rect.right() <= area.right() + 2.0
+                        && hit.rect.bottom() <= area.bottom() + 2.0,
+                    "clipped subpage hit {:?}: {:?}",
+                    hit.action,
+                    hit.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn controls_grace_prevents_stale_poll_bounce_and_notes_select_all_preserves_text() {
+        use crate::panels::controls::{ControlsPanel, ControlsSnapshot};
+        use crate::panels::notes::NotesPanel;
+        use crate::panels::tools::ToolsPanel;
+
+        let (tx, _rx) = EventSender::channel();
+        let mut cfg = Config::default();
+        let theme = ThemeColors::preset("midnight");
+        let mut ctx = PanelCtx {
+            cfg: &mut cfg,
+            tx: &tx,
+            theme: &theme,
+            lang: Lang::Tr,
+        };
+
+        // Controls user toggle must not be immediately reverted by an in-flight stale snapshot
+        let mut ctrl = ControlsPanel::new();
+        ctrl.state.dnd = false;
+        assert!(ctrl.on_action(&Action::CtrlToggleDnd, &mut ctx));
+        assert!(ctrl.state.dnd);
+        let stale = ControlsSnapshot {
+            dnd: false,
+            ..ControlsSnapshot::default()
+        };
+        ctrl.apply_snapshot(stale);
+        assert!(ctrl.state.dnd, "stale snapshot reverted recent DND toggle");
+
+        // Notes Ctrl+A must select all rather than erasing text
+        let mut notes = NotesPanel::new();
+        notes.editor.set_text("Önemli not");
+        notes.editor.focused = true;
+        assert!(notes.on_key(Key::SelectAll, &mut ctx));
+        assert_eq!(notes.editor.text, "Önemli not");
+        assert!(notes.editor.selected_all);
+
+        // Tools clicking format button without staged file returns true with feedback status
+        let mut tools = ToolsPanel::default();
+        assert!(tools.on_action(&Action::ToolsConvertFormat("png".into()), &mut ctx));
+        assert!(tools.status.is_some());
+    }
 }

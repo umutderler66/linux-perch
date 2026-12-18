@@ -29,8 +29,10 @@ pub fn lookup(key: &str) -> Option<&'static str> {
 
         // Search
         "search.placeholder" => "Uygulama ara, hesapla (örn. 24*7) veya web'de ara…",
+        "search.launcher_placeholder" => "Uygulamalarda ara…",
         "search.recent" => "Son Açılanlar",
         "search.apps" => "Uygulamalar",
+        "search.all_apps" => "Tüm Uygulamalar",
         "search.files" => "Dosyalar",
         "search.calc" => "Sonuç",
         "search.web" => "Web'de ara:",
@@ -126,6 +128,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "ctrl.nightlight" => "Gece Işığı",
         "ctrl.energy" => "Güç Tasarrufu",
         "ctrl.dnd" => "Rahatsız Etme",
+        "ctrl.dock" => "Glass Dock",
         "ctrl.back" => "Geri",
         "ctrl.on" => "Açık",
         "ctrl.off" => "Kapalı",
@@ -161,7 +164,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.dock_enable" => "Glass Dock",
         "set.dock_edge" => "Dock konumu",
         "set.dock_floating" => "Yüzen dock",
-        "set.hide_sysbar" => "Mevcut alt barı gizle",
+        "set.hide_sysbar" => "Mevcut alt/üst barı gizle",
         "set.dock_hide" => "Otomatik gizle",
         "set.version" => "Sürüm",
         "set.developer" => "Geliştirici",

@@ -1,5 +1,8 @@
-//! Native X11 backend using `x11rb` (XRandR, EWMH, ARGB visual, XShape click-through, override_redirect overlays).
+//! Native X11 backend using `x11rb` (XRandR, EWMH, ARGB visual, MIT-SHM, XShape click-through, override_redirect overlays).
 
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use x11rb::CURRENT_TIME;
@@ -8,21 +11,27 @@ use x11rb::protocol::Event;
 use x11rb::protocol::randr;
 use x11rb::protocol::render::{self, PictType};
 use x11rb::protocol::shape::{self, SK, SO};
+use x11rb::protocol::shm;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering, ColormapAlloc,
     ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, ImageFormat,
-    InputFocus, PropMode, Rectangle, StackMode, VisualClass, Window, WindowClass,
+    InputFocus, NotifyDetail, NotifyMode, PropMode, Rectangle, StackMode, Visibility, VisualClass,
+    Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::config::DockEdge;
-use crate::geometry::{RectF, RectI};
+use crate::geometry::{RectF, RectI, below_top_bar};
 use crate::panels::Key;
 use crate::platform::{
-    DesktopWindowState, DockSurfaceSpec, MonitorInfo, PlatformHost, PlatformInput, WindowRole,
-    shutdown_requested, sleep_frame_budget,
+    DesktopWindowState, DockSurfaceSpec, MonitorInfo, PlatformHost, PlatformInput, WindowAction,
+    WindowRole, shutdown_requested, sleep_frame_budget,
 };
+
+const RAISE_COOLDOWN: Duration = Duration::from_millis(250);
+const WM_FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const WM_EVENT_POLL_MIN_GAP: Duration = Duration::from_millis(50);
 
 pub struct X11RunOptions {
     pub island_size_px: (u16, u16),
@@ -42,9 +51,14 @@ struct X11Atoms {
     wm_state_fullscreen: u32,
     wm_state_max_vert: u32,
     wm_state_max_horz: u32,
+    wm_state_hidden: u32,
+    wm_change_state: u32,
+    icccm_wm_state: u32,
     active_window: u32,
     client_list: u32,
     supporting_wm_check: u32,
+    net_workarea: u32,
+    net_current_desktop: u32,
     resource_manager: u32,
     wm_class: u32,
     wm_window_type_desktop: u32,
@@ -53,32 +67,203 @@ struct X11Atoms {
 
 impl X11Atoms {
     fn intern(conn: &RustConnection) -> Result<Self, String> {
-        let get = |name: &[u8]| -> Result<u32, String> {
+        let send = |name: &[u8]| {
             conn.intern_atom(false, name)
-                .map_err(|e| format!("intern atom: {e}"))?
-                .reply()
+                .map_err(|e| format!("intern atom: {e}"))
+        };
+        // Pipeline all intern_atom requests into a single round-trip.
+        let c_wm_window_type = send(b"_NET_WM_WINDOW_TYPE")?;
+        let c_wm_window_type_dock = send(b"_NET_WM_WINDOW_TYPE_DOCK")?;
+        let c_wm_state = send(b"_NET_WM_STATE")?;
+        let c_wm_state_above = send(b"_NET_WM_STATE_ABOVE")?;
+        let c_wm_state_sticky = send(b"_NET_WM_STATE_STICKY")?;
+        let c_wm_state_skip_taskbar = send(b"_NET_WM_STATE_SKIP_TASKBAR")?;
+        let c_wm_state_skip_pager = send(b"_NET_WM_STATE_SKIP_PAGER")?;
+        let c_wm_state_fullscreen = send(b"_NET_WM_STATE_FULLSCREEN")?;
+        let c_wm_state_max_vert = send(b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+        let c_wm_state_max_horz = send(b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
+        let c_wm_state_hidden = send(b"_NET_WM_STATE_HIDDEN")?;
+        let c_wm_change_state = send(b"WM_CHANGE_STATE")?;
+        let c_icccm_wm_state = send(b"WM_STATE")?;
+        let c_active_window = send(b"_NET_ACTIVE_WINDOW")?;
+        let c_client_list = send(b"_NET_CLIENT_LIST")?;
+        let c_supporting_wm_check = send(b"_NET_SUPPORTING_WM_CHECK")?;
+        let c_net_workarea = send(b"_NET_WORKAREA")?;
+        let c_net_current_desktop = send(b"_NET_CURRENT_DESKTOP")?;
+        let c_wm_window_type_desktop = send(b"_NET_WM_WINDOW_TYPE_DESKTOP")?;
+        let c_wm_window_type_notification = send(b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?;
+
+        let read = |c: x11rb::cookie::Cookie<'_, RustConnection, xproto::InternAtomReply>| {
+            c.reply()
                 .map(|r| r.atom)
                 .map_err(|e| format!("intern reply: {e}"))
         };
+
         Ok(Self {
-            wm_window_type: get(b"_NET_WM_WINDOW_TYPE")?,
-            wm_window_type_dock: get(b"_NET_WM_WINDOW_TYPE_DOCK")?,
-            wm_state: get(b"_NET_WM_STATE")?,
-            wm_state_above: get(b"_NET_WM_STATE_ABOVE")?,
-            wm_state_sticky: get(b"_NET_WM_STATE_STICKY")?,
-            wm_state_skip_taskbar: get(b"_NET_WM_STATE_SKIP_TASKBAR")?,
-            wm_state_skip_pager: get(b"_NET_WM_STATE_SKIP_PAGER")?,
-            wm_state_fullscreen: get(b"_NET_WM_STATE_FULLSCREEN")?,
-            wm_state_max_vert: get(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
-            wm_state_max_horz: get(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
-            active_window: get(b"_NET_ACTIVE_WINDOW")?,
-            client_list: get(b"_NET_CLIENT_LIST")?,
-            supporting_wm_check: get(b"_NET_SUPPORTING_WM_CHECK")?,
+            wm_window_type: read(c_wm_window_type)?,
+            wm_window_type_dock: read(c_wm_window_type_dock)?,
+            wm_state: read(c_wm_state)?,
+            wm_state_above: read(c_wm_state_above)?,
+            wm_state_sticky: read(c_wm_state_sticky)?,
+            wm_state_skip_taskbar: read(c_wm_state_skip_taskbar)?,
+            wm_state_skip_pager: read(c_wm_state_skip_pager)?,
+            wm_state_fullscreen: read(c_wm_state_fullscreen)?,
+            wm_state_max_vert: read(c_wm_state_max_vert)?,
+            wm_state_max_horz: read(c_wm_state_max_horz)?,
+            wm_state_hidden: read(c_wm_state_hidden)?,
+            wm_change_state: read(c_wm_change_state)?,
+            icccm_wm_state: read(c_icccm_wm_state)?,
+            active_window: read(c_active_window)?,
+            client_list: read(c_client_list)?,
+            supporting_wm_check: read(c_supporting_wm_check)?,
+            net_workarea: read(c_net_workarea)?,
+            net_current_desktop: read(c_net_current_desktop)?,
             resource_manager: AtomEnum::RESOURCE_MANAGER.into(),
             wm_class: AtomEnum::WM_CLASS.into(),
-            wm_window_type_desktop: get(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
-            wm_window_type_notification: get(b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?,
+            wm_window_type_desktop: read(c_wm_window_type_desktop)?,
+            wm_window_type_notification: read(c_wm_window_type_notification)?,
         })
+    }
+}
+
+struct ShmBuffer {
+    seg: shm::Seg,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl ShmBuffer {
+    fn new(conn: &RustConnection, byte_len: usize) -> Option<Self> {
+        if byte_len == 0 {
+            return None;
+        }
+        unsafe extern "C" {
+            fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+            fn mmap(
+                addr: *mut c_void,
+                length: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut c_void;
+            fn munmap(addr: *mut c_void, length: usize) -> i32;
+        }
+        const MFD_CLOEXEC: u32 = 1;
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_SHARED: i32 = 1;
+        let map_failed = usize::MAX as *mut c_void;
+
+        // SAFETY: Passing a static NUL-terminated C string literal to `memfd_create`.
+        let fd = unsafe { memfd_create(c"linux-perch-x11".as_ptr(), MFD_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a freshly created owned file descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        if file.set_len(byte_len as u64).is_err() {
+            return None;
+        }
+        // SAFETY: `file` is valid and sized to `byte_len`; `MAP_SHARED` mapping is unmapped in `Drop` or on error below.
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == map_failed || ptr.is_null() {
+            return None;
+        }
+
+        let seg = match conn.generate_id() {
+            Ok(id) => id,
+            Err(_) => {
+                // SAFETY: `ptr` was returned by `mmap` with `byte_len`.
+                unsafe {
+                    let _ = munmap(ptr, byte_len);
+                }
+                return None;
+            }
+        };
+
+        let owned_fd = OwnedFd::from(file);
+        if shm::attach_fd(conn, seg, owned_fd, true)
+            .ok()
+            .and_then(|cookie| cookie.check().ok())
+            .is_none()
+        {
+            // SAFETY: `ptr` was returned by `mmap` with `byte_len`.
+            unsafe {
+                let _ = munmap(ptr, byte_len);
+            }
+            return None;
+        }
+
+        Some(Self {
+            seg,
+            ptr: ptr.cast::<u8>(),
+            len: byte_len,
+        })
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` points to a valid `MAP_SHARED` allocation of `self.len` bytes owned exclusively for writing between syncs.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    fn detach_and_drop(self, conn: &RustConnection) {
+        let _ = shm::detach(conn, self.seg);
+        drop(self);
+    }
+}
+
+impl Drop for ShmBuffer {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn munmap(addr: *mut c_void, length: usize) -> i32;
+        }
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `self.ptr` and `self.len` come from a successful `mmap` in `ShmBuffer::new`.
+            unsafe {
+                let _ = munmap(self.ptr.cast(), self.len);
+            }
+        }
+    }
+}
+
+fn probe_mit_shm(conn: &RustConnection) -> bool {
+    shm::query_version(conn)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|r| r.major_version > 1 || (r.major_version == 1 && r.minor_version >= 2))
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+fn wait_fd_readable(fd: RawFd, timeout_ms: i32) {
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    }
+    const POLLIN: i16 = 0x0001;
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid stack pointer to one `PollFd` entry for the duration of `poll`.
+    unsafe {
+        let _ = poll(&mut pfd, 1, timeout_ms.max(0));
     }
 }
 
@@ -91,8 +276,43 @@ struct X11Window {
     width: u16,
     height: u16,
     mapped: bool,
-    last_input_rect: Option<RectF>,
+    last_input_rect: Option<Option<Rectangle>>,
     last_bounding_hash: Option<u64>,
+    last_painted_bottom: u16,
+    last_raise: Instant,
+    shm: Option<ShmBuffer>,
+    shm_enabled: bool,
+}
+
+impl X11Window {
+    fn ensure_shm(&mut self, conn: &RustConnection, min_bytes: usize) -> Option<&mut ShmBuffer> {
+        if !self.shm_enabled {
+            return None;
+        }
+        let need_alloc = self.shm.as_ref().is_none_or(|b| b.len < min_bytes);
+        if need_alloc {
+            if let Some(old) = self.shm.take() {
+                old.detach_and_drop(conn);
+            }
+            let target = min_bytes.max(usize::from(self.width) * usize::from(self.height) * 4);
+            match ShmBuffer::new(conn, target) {
+                Some(buf) => self.shm = Some(buf),
+                None => {
+                    self.shm_enabled = false;
+                    return None;
+                }
+            }
+        }
+        self.shm.as_mut()
+    }
+
+    fn destroy(mut self, conn: &RustConnection) {
+        if let Some(shm) = self.shm.take() {
+            shm.detach_and_drop(conn);
+        }
+        let _ = conn.unmap_window(self.win);
+        let _ = conn.destroy_window(self.win);
+    }
 }
 
 pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), String> {
@@ -126,36 +346,65 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
         .and_then(|c| c.reply().ok())
         .is_some_and(|r| r.owner != 0);
 
+    let shm_available = probe_mit_shm(&conn);
     let (depth, visual_id, colormap) = choose_argb_or_root_visual(&conn, screen)?;
 
+    // Subscribe to root property changes so we react immediately to _NET_WORKAREA (top bar),
+    // _NET_ACTIVE_WINDOW, and _NET_CLIENT_LIST updates.
+    let _ = conn.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    );
+
+    let mut workarea = read_workarea(&conn, root, &atoms);
     let scale = monitor.scale;
     let island_w = ((f32::from(opts.island_size_px.0) * scale).round() as u16).max(520);
     let island_h = ((f32::from(opts.island_size_px.1) * scale).round() as u16).max(260);
     let island_x = (monitor.rect.left + (monitor.rect.width() - i32::from(island_w)) / 2) as i16;
-    let island_y = monitor.rect.top as i16;
+    let island_y = compute_island_y(monitor.rect, workarea);
 
     // Always use override_redirect=true so EWMH WMs (GNOME Mutter, KWin, Openbox) never
-    // displace, clip, or shove our overlays inside _NET_WORKAREA.
+    // displace or decorate our overlays, while positioning cleanly below any native top bar
+    // detected via _NET_WORKAREA so GNOME Shell's COW input region never swallows hover/clicks.
     let mut island_win = create_overlay_window(
-        &conn, root, depth, visual_id, colormap, island_x, island_y, island_w, island_h, true,
+        &conn,
+        root,
+        depth,
+        visual_id,
+        colormap,
+        island_x,
+        island_y,
+        island_w,
+        island_h,
+        true,
+        shm_available,
         &atoms,
     )?;
 
     conn.map_window(island_win.win)
         .map_err(|e| format!("map island: {e}"))?;
-    raise_window(&conn, island_win.win);
+    maybe_raise_window(&conn, &mut island_win, true);
     island_win.mapped = true;
 
     let mut last_dock_spec = opts.dock.clone().or_else(|| host.dock_spec());
     let mut dock_win: Option<X11Window> = None;
     if let Some(spec) = &last_dock_spec {
         let mut w = create_dock_window(
-            &conn, root, depth, visual_id, colormap, &monitor, spec, &atoms,
+            &conn,
+            root,
+            depth,
+            visual_id,
+            colormap,
+            &monitor,
+            workarea,
+            spec,
+            shm_available,
+            &atoms,
         )?;
         if host.dock_visible() {
             conn.map_window(w.win)
                 .map_err(|e| format!("map dock: {e}"))?;
-            raise_window(&conn, w.win);
+            maybe_raise_window(&conn, &mut w, true);
             w.mapped = true;
         }
         dock_win = Some(w);
@@ -163,14 +412,16 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
 
     conn.flush().map_err(|e| format!("x11 flush: {e}"))?;
     log::info!(
-        "X11 backend initialized: monitor {}x{}, scale={:.2}, depth={}, visual=0x{:x}, ewmh_wm={}, composited={}, dock={}",
+        "X11 backend initialized: monitor {}x{}, island_y={}, scale={:.2}, depth={}, visual=0x{:x}, ewmh_wm={}, composited={}, shm={}, dock={}",
         monitor.rect.width(),
         monitor.rect.height(),
+        island_y,
         monitor.scale,
         depth,
         visual_id,
         has_ewmh_wm,
         composited,
+        island_win.shm_enabled,
         dock_win.is_some()
     );
 
@@ -178,6 +429,7 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
     let use_bounding_shape = !composited || depth != 32;
     let mut had_kb_focus = false;
     let mut prev_focus: Option<Window> = None;
+    let mut prev_hidden_fullscreen = host.is_island_hidden_fullscreen();
     let kb_want = draw_island(
         &conn,
         &mut island_win,
@@ -197,13 +449,16 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
     {
         draw_dock(&conn, dw, host, monitor.scale, use_bounding_shape)?;
     }
-    let _ = conn.flush();
+    let _ = conn.sync();
 
     let start = Instant::now();
     let mut last_tick = start;
     let mut last_wm_poll = start - Duration::from_secs(5);
+    let mut wm_poll_requested = false;
+    let mut wm_poll_after: Option<Instant> = None;
     let mut last_desktop_state = DesktopWindowState::default();
     let mut keymap = load_keymap(&conn);
+    let x11_fd = conn.stream().as_raw_fd();
 
     loop {
         let frame_start = Instant::now();
@@ -220,6 +475,7 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
         let mut force_redraw_island = false;
         let mut force_redraw_dock = false;
         let mut clicked_island = false;
+        let mut workarea_dirty = false;
         let mut motion_island: Option<(f32, f32)> = None;
         let mut motion_dock: Option<(f32, f32)> = None;
 
@@ -227,6 +483,27 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
             match &ev {
                 Event::MappingNotify(_) => {
                     keymap = load_keymap(&conn);
+                }
+                Event::PropertyNotify(p) if p.window == root => {
+                    if p.atom == atoms.net_workarea || p.atom == atoms.net_current_desktop {
+                        workarea_dirty = true;
+                    } else if p.atom == atoms.active_window || p.atom == atoms.client_list {
+                        wm_poll_requested = true;
+                    }
+                    continue;
+                }
+                Event::VisibilityNotify(vis) => {
+                    if vis.state != Visibility::UNOBSCURED {
+                        if vis.window == island_win.win && !host.is_island_hidden_fullscreen() {
+                            maybe_raise_window(&conn, &mut island_win, false);
+                        } else if let Some(dw) = &mut dock_win
+                            && dw.win == vis.window
+                            && dw.mapped
+                        {
+                            maybe_raise_window(&conn, dw, false);
+                        }
+                    }
+                    continue;
                 }
                 Event::MotionNotify(m) => {
                     if m.event == island_win.win {
@@ -238,15 +515,80 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
                     }
                     continue;
                 }
-                Event::Expose(exp) if exp.count == 0 => {
-                    if exp.window == island_win.win {
-                        force_redraw_island = true;
-                    } else if dock_win.as_ref().is_some_and(|d| d.win == exp.window) {
-                        force_redraw_dock = true;
+                Event::EnterNotify(e) => {
+                    if is_spurious_crossing(e.mode, e.detail) {
+                        continue;
                     }
                 }
-                Event::ButtonPress(b) if b.event == island_win.win && b.detail == 1 => {
-                    clicked_island = true;
+                Event::LeaveNotify(e) => {
+                    if is_spurious_crossing(e.mode, e.detail) {
+                        continue;
+                    }
+                    // Clear any coalesced prior motion so PointerMove never fires after PointerLeave.
+                    if e.event == island_win.win {
+                        motion_island = None;
+                    } else if dock_win.as_ref().is_some_and(|d| d.win == e.event) {
+                        motion_dock = None;
+                    }
+                }
+                Event::Expose(exp) if exp.count == 0 => {
+                    if exp.window == island_win.win {
+                        island_win.last_painted_bottom = island_win.height;
+                        force_redraw_island = true;
+                    } else if let Some(dw) = &mut dock_win
+                        && dw.win == exp.window
+                    {
+                        dw.last_painted_bottom = dw.height;
+                        force_redraw_dock = true;
+                    }
+                    continue;
+                }
+                Event::ButtonPress(b) => {
+                    if b.event == island_win.win {
+                        if let Some((x, y)) = motion_island.take() {
+                            host.handle_input(PlatformInput::PointerMove {
+                                role: WindowRole::Island,
+                                x,
+                                y,
+                            });
+                        }
+                        if b.detail == 1 {
+                            clicked_island = true;
+                        }
+                        if !host.is_island_hidden_fullscreen() {
+                            maybe_raise_window(&conn, &mut island_win, false);
+                        }
+                    } else if let Some(dw) = &mut dock_win
+                        && dw.win == b.event
+                    {
+                        if let Some((x, y)) = motion_dock.take() {
+                            host.handle_input(PlatformInput::PointerMove {
+                                role: WindowRole::Dock,
+                                x,
+                                y,
+                            });
+                        }
+                        maybe_raise_window(&conn, dw, false);
+                    }
+                }
+                Event::ButtonRelease(b) => {
+                    if b.event == island_win.win {
+                        if let Some((x, y)) = motion_island.take() {
+                            host.handle_input(PlatformInput::PointerMove {
+                                role: WindowRole::Island,
+                                x,
+                                y,
+                            });
+                        }
+                    } else if dock_win.as_ref().is_some_and(|d| d.win == b.event)
+                        && let Some((x, y)) = motion_dock.take()
+                    {
+                        host.handle_input(PlatformInput::PointerMove {
+                            role: WindowRole::Dock,
+                            x,
+                            y,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -268,8 +610,31 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
             });
         }
 
-        if last_wm_poll.elapsed() >= Duration::from_millis(750) {
+        let mut synced_x11 = false;
+        if workarea_dirty {
+            synced_x11 = true;
+            workarea = read_workarea(&conn, root, &atoms);
+            let next_y = compute_island_y(monitor.rect, workarea);
+            if next_y != island_win.y {
+                let _ = conn.configure_window(
+                    island_win.win,
+                    &ConfigureWindowAux::new().y(i32::from(next_y)),
+                );
+                island_win.y = next_y;
+                log::info!("Repositioned X11 island to y={next_y} after workarea change");
+            }
+        }
+
+        let due_fallback = last_wm_poll.elapsed() >= WM_FALLBACK_POLL_INTERVAL;
+        let due_event = wm_poll_requested && last_wm_poll.elapsed() >= WM_EVENT_POLL_MIN_GAP;
+        let due_followup = wm_poll_after.is_some_and(|t| Instant::now() >= t);
+        if due_fallback || due_event || due_followup {
+            wm_poll_requested = false;
+            if due_followup {
+                wm_poll_after = None;
+            }
             last_wm_poll = Instant::now();
+            synced_x11 = true;
             let ws = poll_desktop_windows(
                 &conn,
                 root,
@@ -283,15 +648,31 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
             }
         }
 
-        if let Some(target_cls) = host.take_pending_activate() {
-            activate_window_by_class(
-                &conn,
-                root,
-                &atoms,
-                &target_cls,
-                island_win.win,
-                dock_win.as_ref().map(|d| d.win),
-            );
+        if let Some(action) = host.take_pending_window_action() {
+            synced_x11 = true;
+            match action {
+                WindowAction::Activate(target_cls) => {
+                    activate_window_by_class(
+                        &conn,
+                        root,
+                        &atoms,
+                        &target_cls,
+                        island_win.win,
+                        dock_win.as_ref().map(|d| d.win),
+                    );
+                }
+                WindowAction::Minimize(target_cls) => {
+                    minimize_window_by_class(
+                        &conn,
+                        root,
+                        &atoms,
+                        &target_cls,
+                        island_win.win,
+                        dock_win.as_ref().map(|d| d.win),
+                    );
+                }
+            }
+            wm_poll_after = Some(Instant::now() + Duration::from_millis(100));
         }
 
         let dt = (frame_start - last_tick).as_secs_f32().clamp(0.001, 0.1);
@@ -305,14 +686,13 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
             match &cur_dock_spec {
                 None => {
                     if let Some(old) = dock_win.take() {
-                        let _ = conn.unmap_window(old.win);
-                        let _ = conn.destroy_window(old.win);
+                        old.destroy(&conn);
                     }
                 }
                 Some(spec) => {
                     if let Some(dw) = &mut dock_win {
                         let (dx, dy, dw_px, dh_px) =
-                            compute_dock_geometry(&monitor, spec, monitor.scale);
+                            compute_dock_geometry(&monitor, workarea, spec, monitor.scale);
                         if (dw.x, dw.y, dw.width, dw.height) != (dx, dy, dw_px, dh_px) {
                             let _ = conn.configure_window(
                                 dw.win,
@@ -328,14 +708,24 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
                             dw.height = dh_px;
                             dw.last_input_rect = None;
                             dw.last_bounding_hash = None;
+                            dw.last_painted_bottom = dh_px;
                             force_redraw_dock = true;
                         }
                     } else if let Ok(mut w) = create_dock_window(
-                        &conn, root, depth, visual_id, colormap, &monitor, spec, &atoms,
+                        &conn,
+                        root,
+                        depth,
+                        visual_id,
+                        colormap,
+                        &monitor,
+                        workarea,
+                        spec,
+                        shm_available,
+                        &atoms,
                     ) {
                         if host.dock_visible() {
                             let _ = conn.map_window(w.win);
-                            raise_window(&conn, w.win);
+                            maybe_raise_window(&conn, &mut w, true);
                             w.mapped = true;
                         }
                         force_redraw_dock = true;
@@ -352,7 +742,8 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
         {
             if want_dock_vis {
                 let _ = conn.map_window(dw.win);
-                raise_window(&conn, dw.win);
+                maybe_raise_window(&conn, dw, true);
+                dw.last_painted_bottom = dw.height;
                 force_redraw_dock = true;
             } else {
                 let _ = conn.unmap_window(dw.win);
@@ -360,6 +751,13 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
             dw.mapped = want_dock_vis;
         }
 
+        let hidden_fullscreen = host.is_island_hidden_fullscreen();
+        if prev_hidden_fullscreen && !hidden_fullscreen {
+            maybe_raise_window(&conn, &mut island_win, true);
+        }
+        prev_hidden_fullscreen = hidden_fullscreen;
+
+        let mut did_draw = false;
         if force_redraw_island || host.island_needs_redraw() {
             let want_kb = draw_island(
                 &conn,
@@ -368,6 +766,7 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
                 monitor.scale,
                 use_bounding_shape,
             )?;
+            did_draw = true;
             if clicked_island && want_kb {
                 had_kb_focus = false; // Force re-grant focus on click
             }
@@ -378,9 +777,6 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
                 &mut had_kb_focus,
                 &mut prev_focus,
             );
-            if !host.is_island_hidden_fullscreen() {
-                raise_window(&conn, island_win.win);
-            }
         } else if clicked_island && had_kb_focus {
             let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, island_win.win, CURRENT_TIME);
         }
@@ -390,11 +786,26 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
             && (force_redraw_dock || host.dock_needs_redraw())
         {
             draw_dock(&conn, dw, host, monitor.scale, use_bounding_shape)?;
+            did_draw = true;
         }
 
         let _ = monitor.name.len();
-        let _ = conn.flush();
-        sleep_frame_budget(frame_start.elapsed(), 60);
+        if did_draw {
+            // Keep X11 request queue synced so SHM buffers are never overwritten in-flight
+            // and 60fps animations never pile up frames faster than Xorg can consume them.
+            let _ = conn.sync();
+            sleep_frame_budget(frame_start.elapsed(), 60);
+        } else {
+            let _ = conn.flush();
+            // When idle, wait on the X11 socket with a short timeout so pointer/key events wake
+            // immediately (<1ms) while keeping idle CPU near zero.
+            if !synced_x11 {
+                let wait_ms = if opts.smoke_exit_ms.is_some() { 16 } else { 25 };
+                wait_fd_readable(x11_fd, wait_ms);
+            } else {
+                sleep_frame_budget(frame_start.elapsed(), 60);
+            }
+        }
     }
 
     if let Some(prev) = prev_focus
@@ -402,11 +813,9 @@ pub fn run(host: &mut dyn PlatformHost, opts: X11RunOptions) -> Result<(), Strin
     {
         let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, prev, CURRENT_TIME);
     }
-    let _ = conn.unmap_window(island_win.win);
-    let _ = conn.destroy_window(island_win.win);
+    island_win.destroy(&conn);
     if let Some(dw) = dock_win {
-        let _ = conn.unmap_window(dw.win);
-        let _ = conn.destroy_window(dw.win);
+        dw.destroy(&conn);
     }
     let _ = conn.flush();
 
@@ -442,6 +851,71 @@ fn raise_window(conn: &RustConnection, win: Window) {
     let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
 }
 
+fn maybe_raise_window(conn: &RustConnection, win: &mut X11Window, force: bool) {
+    if !force && win.last_raise.elapsed() < RAISE_COOLDOWN {
+        return;
+    }
+    win.last_raise = Instant::now();
+    raise_window(conn, win.win);
+}
+
+fn read_workarea(conn: &RustConnection, root: Window, atoms: &X11Atoms) -> Option<RectI> {
+    let desk_cookie = conn
+        .get_property(
+            false,
+            root,
+            atoms.net_current_desktop,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        )
+        .ok();
+    let wa_cookie = conn
+        .get_property(false, root, atoms.net_workarea, AtomEnum::CARDINAL, 0, 64)
+        .ok()?;
+    let desktop = desk_cookie
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+        .unwrap_or(0) as usize;
+    let reply = wa_cookie.reply().ok()?;
+    let vals: Vec<u32> = reply.value32()?.collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let base = if desktop * 4 + 3 < vals.len() {
+        desktop * 4
+    } else {
+        0
+    };
+    let x = vals[base] as i32;
+    let y = vals[base + 1] as i32;
+    let w = vals[base + 2] as i32;
+    let h = vals[base + 3] as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(RectI {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    })
+}
+
+/// Computes the vertical X11 coordinate for the island, placing it flush beneath any native
+/// desktop top bar (e.g. Ubuntu GNOME top bar) reported via `_NET_WORKAREA`.
+pub fn compute_island_y(monitor: RectI, workarea: Option<RectI>) -> i16 {
+    if let Some(work) = workarea
+        && work.width() > 0
+        && work.height() > 0
+        && work.right > monitor.left
+        && work.left < monitor.right
+    {
+        return below_top_bar(monitor, work, 0).top as i16;
+    }
+    monitor.top as i16
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_dock_window(
     conn: &RustConnection,
@@ -450,17 +924,31 @@ fn create_dock_window(
     visual_id: u32,
     colormap: u32,
     monitor: &MonitorInfo,
+    workarea: Option<RectI>,
     spec: &DockSurfaceSpec,
+    shm_available: bool,
     atoms: &X11Atoms,
 ) -> Result<X11Window, String> {
-    let (dx, dy, dw, dh) = compute_dock_geometry(monitor, spec, monitor.scale);
+    let (dx, dy, dw, dh) = compute_dock_geometry(monitor, workarea, spec, monitor.scale);
     create_overlay_window(
-        conn, root, depth, visual_id, colormap, dx, dy, dw, dh, true, atoms,
+        conn,
+        root,
+        depth,
+        visual_id,
+        colormap,
+        dx,
+        dy,
+        dw,
+        dh,
+        true,
+        shm_available,
+        atoms,
     )
 }
 
 fn compute_dock_geometry(
     monitor: &MonitorInfo,
+    workarea: Option<RectI>,
     spec: &DockSurfaceSpec,
     scale: f32,
 ) -> (i16, i16, u16, u16) {
@@ -471,6 +959,7 @@ fn compute_dock_geometry(
     };
     let dw = ((spec.width_dip * scale).ceil() as u16).max(60);
     let dh = ((spec.height_dip * scale).ceil() as u16).max(40);
+    let top_edge = i32::from(compute_island_y(monitor.rect, workarea));
     let (dx, dy) = match spec.edge {
         DockEdge::Bottom => (
             monitor.rect.left + (monitor.rect.width() - i32::from(dw)) / 2,
@@ -478,7 +967,7 @@ fn compute_dock_geometry(
         ),
         DockEdge::Top => (
             monitor.rect.left + (monitor.rect.width() - i32::from(dw)) / 2,
-            monitor.rect.top + margin,
+            top_edge + margin,
         ),
         DockEdge::Left => (
             monitor.rect.left + margin,
@@ -640,10 +1129,12 @@ fn create_overlay_window(
     w: u16,
     h: u16,
     override_redirect: bool,
+    shm_available: bool,
     atoms: &X11Atoms,
 ) -> Result<X11Window, String> {
     let win = conn.generate_id().map_err(|e| format!("gen win id: {e}"))?;
     let events = EventMask::EXPOSURE
+        | EventMask::VISIBILITY_CHANGE
         | EventMask::POINTER_MOTION
         | EventMask::ENTER_WINDOW
         | EventMask::LEAVE_WINDOW
@@ -698,6 +1189,13 @@ fn create_overlay_window(
     let _ =
         conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(events));
 
+    let init_shm = if shm_available {
+        ShmBuffer::new(conn, usize::from(w) * usize::from(h) * 4)
+    } else {
+        None
+    };
+    let shm_enabled = init_shm.is_some();
+
     Ok(X11Window {
         win,
         gc,
@@ -709,22 +1207,73 @@ fn create_overlay_window(
         mapped: false,
         last_input_rect: None,
         last_bounding_hash: None,
+        last_painted_bottom: h,
+        last_raise: Instant::now() - Duration::from_secs(10),
+        shm: init_shm,
+        shm_enabled,
     })
 }
 
-fn apply_input_shape(conn: &RustConnection, win: &mut X11Window, rect: Option<RectF>, scale: f32) {
-    if rect == win.last_input_rect {
+/// Converts a logical DIP input rect to an integer X11 `Rectangle` clamped to window bounds,
+/// enforcing a minimum vertical hit target so the overlay never shrinks into an unclickable sliver.
+pub fn rect_f_to_x11_input_rect(
+    rect: Option<RectF>,
+    win_w: u16,
+    win_h: u16,
+    scale: f32,
+    min_h_dip: f32,
+) -> Option<Rectangle> {
+    if win_w == 0 || win_h == 0 {
+        return None;
+    }
+    rect.map(|r| {
+        let x = (r.x * scale)
+            .floor()
+            .clamp(0.0, f32::from(win_w.saturating_sub(1))) as i16;
+        let y = (r.y * scale)
+            .floor()
+            .clamp(0.0, f32::from(win_h.saturating_sub(1))) as i16;
+        let max_w = win_w.saturating_sub(x as u16).max(1);
+        let max_h = win_h.saturating_sub(y as u16).max(1);
+        let min_h_px = (min_h_dip * scale).ceil().max(1.0) as u16;
+        let width = ((r.w * scale).ceil() as u16).clamp(1, max_w);
+        let height = ((r.h * scale).ceil() as u16).max(min_h_px).clamp(1, max_h);
+        Rectangle {
+            x,
+            y,
+            width,
+            height,
+        }
+    })
+}
+
+fn x11_rect_eq(a: Option<Rectangle>, b: Option<Rectangle>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn apply_input_shape(
+    conn: &RustConnection,
+    win: &mut X11Window,
+    rect: Option<RectF>,
+    scale: f32,
+    min_h_dip: f32,
+) {
+    let next = rect_f_to_x11_input_rect(rect, win.width, win.height, scale, min_h_dip);
+    if let Some(prev) = win.last_input_rect
+        && x11_rect_eq(prev, next)
+    {
         return;
     }
-    win.last_input_rect = rect;
-    let rects: Vec<Rectangle> = match rect {
-        Some(r) => vec![Rectangle {
-            x: (r.x * scale).floor() as i16,
-            y: (r.y * scale).floor() as i16,
-            width: ((r.w * scale).ceil() as u16).max(1),
-            height: ((r.h * scale).ceil() as u16).max(1),
-        }],
-        None => Vec::new(),
+    win.last_input_rect = Some(next);
+    let rects: &[Rectangle] = match &next {
+        Some(r) => std::slice::from_ref(r),
+        None => &[],
     };
     let _ = shape::rectangles(
         conn,
@@ -734,7 +1283,7 @@ fn apply_input_shape(conn: &RustConnection, win: &mut X11Window, rect: Option<Re
         win.win,
         0,
         0,
-        &rects,
+        rects,
     );
 }
 
@@ -802,9 +1351,15 @@ pub fn compute_bounding_rects(
     (rects, hash)
 }
 
-fn apply_bounding_shape(conn: &RustConnection, win: &mut X11Window, bgra: &[u8], w: u16, h: u16) {
+fn apply_bounding_shape(
+    conn: &RustConnection,
+    win: &mut X11Window,
+    bgra: &[u8],
+    w: u16,
+    active_h: u16,
+) {
     let draw_w = w.min(win.width);
-    let draw_h = h.min(win.height);
+    let draw_h = active_h.min(win.height);
     let (rects, hash) = compute_bounding_rects(bgra, draw_w, draw_h, w);
     if win.last_bounding_hash == Some(hash) {
         return;
@@ -822,6 +1377,23 @@ fn apply_bounding_shape(conn: &RustConnection, win: &mut X11Window, bgra: &[u8],
     );
 }
 
+/// Finds the lowest non-transparent row (`1..=h`, or `0` if completely transparent) in premultiplied BGRA.
+pub fn find_active_bottom(bgra: &[u8], w: u16, h: u16) -> u16 {
+    let row_bytes = usize::from(w) * 4;
+    if row_bytes == 0 || h == 0 {
+        return 0;
+    }
+    let avail_rows = (bgra.len() / row_bytes).min(usize::from(h));
+    for y in (0..avail_rows).rev() {
+        let row = &bgra[y * row_bytes..(y + 1) * row_bytes];
+        let (chunks, rem) = row.as_chunks::<8>();
+        if chunks.iter().any(|&c| u64::from_ne_bytes(c) != 0) || rem.iter().any(|&b| b != 0) {
+            return (y + 1) as u16;
+        }
+    }
+    0
+}
+
 fn draw_island(
     conn: &RustConnection,
     win: &mut X11Window,
@@ -833,11 +1405,19 @@ fn draw_island(
     if w == 0 || h == 0 {
         return Ok(want_kb);
     }
+    let w16 = w as u16;
+    let h16 = h as u16;
+    let cur_bottom = find_active_bottom(&bgra, w16, h16.min(win.height));
     if use_bounding_shape {
-        apply_bounding_shape(conn, win, &bgra, w as u16, h as u16);
+        apply_bounding_shape(conn, win, &bgra, w16, cur_bottom);
     }
-    apply_input_shape(conn, win, input_rect, scale);
-    put_bgra_image(conn, win, w as u16, h as u16, &bgra)?;
+    let min_h_dip = if host.is_island_hidden_fullscreen() {
+        6.0
+    } else {
+        24.0
+    };
+    apply_input_shape(conn, win, input_rect, scale, min_h_dip);
+    put_bgra_image(conn, win, w16, h16, cur_bottom, &bgra)?;
     Ok(want_kb)
 }
 
@@ -854,18 +1434,39 @@ fn draw_dock(
     if w == 0 || h == 0 {
         return Ok(());
     }
+    let w16 = w as u16;
+    let h16 = h as u16;
+    let cur_bottom = find_active_bottom(&bgra, w16, h16.min(win.height));
     if use_bounding_shape {
-        apply_bounding_shape(conn, win, &bgra, w as u16, h as u16);
+        apply_bounding_shape(conn, win, &bgra, w16, cur_bottom);
     }
-    apply_input_shape(conn, win, input_rect, scale);
-    put_bgra_image(conn, win, w as u16, h as u16, &bgra)
+    apply_input_shape(conn, win, input_rect, scale, 1.0);
+    put_bgra_image(conn, win, w16, h16, cur_bottom, &bgra)
+}
+
+fn composite_24bit_bgra(src: &[u8], dst: &mut [u8]) {
+    for (px, out) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = u16::from(px[3]);
+        let inv = 255 - a;
+        let bg = [30u16, 26, 40];
+        out[0] = (u16::from(px[0]) + (bg[0] * inv + 127) / 255).min(255) as u8;
+        out[1] = (u16::from(px[1]) + (bg[1] * inv + 127) / 255).min(255) as u8;
+        out[2] = (u16::from(px[2]) + (bg[2] * inv + 127) / 255).min(255) as u8;
+        out[3] = 255;
+    }
 }
 
 fn put_bgra_image(
     conn: &RustConnection,
-    win: &X11Window,
+    win: &mut X11Window,
     w: u16,
     h: u16,
+    cur_bottom: u16,
     bgra: &[u8],
 ) -> Result<(), String> {
     let draw_w = w.min(win.width);
@@ -873,36 +1474,70 @@ fn put_bgra_image(
     if draw_w == 0 || draw_h == 0 {
         return Ok(());
     }
-    // For 24-bit Xvfb / non-composited X11 visuals, composite onto dark neutral backdrop so text/cards remain crisp.
-    let upload_buf: Vec<u8>;
-    let payload: &[u8] = if win.depth == 32 {
-        bgra
+    // Upload only rows 0..upload_h where upload_h covers both the current frame's painted height
+    // and any taller rows painted on the previous frame (clearing them cleanly to transparent).
+    let clamped_cur = cur_bottom.min(draw_h);
+    let upload_h = clamped_cur.max(win.last_painted_bottom).min(draw_h);
+    win.last_painted_bottom = clamped_cur;
+    if upload_h == 0 {
+        return Ok(());
+    }
+
+    let row_bytes = usize::from(w) * 4;
+    let upload_bytes = (usize::from(upload_h) * row_bytes).min(bgra.len());
+    if upload_bytes == 0 {
+        return Ok(());
+    }
+    let src_band = &bgra[..upload_bytes];
+    let depth = win.depth;
+    let drawable = win.win;
+    let gc = win.gc;
+
+    // Fast path: zero-socket-copy MIT-SHM upload of the dirty vertical band.
+    if let Some(shm_buf) = win.ensure_shm(conn, upload_bytes) {
+        let dst = &mut shm_buf.as_mut_slice()[..upload_bytes];
+        if depth == 32 {
+            dst.copy_from_slice(src_band);
+        } else {
+            composite_24bit_bgra(src_band, dst);
+        }
+        let seg = shm_buf.seg;
+        shm::put_image(
+            conn,
+            drawable,
+            gc,
+            w,
+            upload_h,
+            0,
+            0,
+            draw_w,
+            upload_h,
+            0,
+            0,
+            depth,
+            ImageFormat::Z_PIXMAP.into(),
+            false,
+            seg,
+            0,
+        )
+        .map_err(|e| format!("x11 shm::put_image: {e}"))?;
+        return Ok(());
+    }
+
+    // Fallback: dirty-band row strips over socket so we never exceed X11 max_request_length.
+    let mut upload_buf: Vec<u8>;
+    let payload: &[u8] = if depth == 32 {
+        src_band
     } else {
-        upload_buf = bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|px| {
-                let a = u16::from(px[3]);
-                let inv = 255 - a;
-                let bg = [30u16, 26, 40];
-                [
-                    (u16::from(px[0]) + (bg[0] * inv + 127) / 255).min(255) as u8,
-                    (u16::from(px[1]) + (bg[1] * inv + 127) / 255).min(255) as u8,
-                    (u16::from(px[2]) + (bg[2] * inv + 127) / 255).min(255) as u8,
-                    255,
-                ]
-            })
-            .collect();
+        upload_buf = vec![0u8; upload_bytes];
+        composite_24bit_bgra(src_band, &mut upload_buf);
         &upload_buf
     };
 
-    // Send in row strips so we never exceed X11 max_request_length
-    let row_bytes = usize::from(w) * 4;
-    let max_rows = (65536 / row_bytes.max(1)).max(1).min(usize::from(draw_h));
+    let max_rows = (65536 / row_bytes.max(1)).max(1).min(usize::from(upload_h));
     let mut y = 0usize;
-    while y < usize::from(draw_h) {
-        let rows = (usize::from(draw_h) - y).min(max_rows);
+    while y < usize::from(upload_h) {
+        let rows = (usize::from(upload_h) - y).min(max_rows);
         let start = y * row_bytes;
         let end = (start + rows * row_bytes).min(payload.len());
         if start >= end {
@@ -910,20 +1545,33 @@ fn put_bgra_image(
         }
         conn.put_image(
             ImageFormat::Z_PIXMAP,
-            win.win,
-            win.gc,
+            drawable,
+            gc,
             w,
             rows as u16,
             0,
             y as i16,
             0,
-            win.depth,
+            depth,
             &payload[start..end],
         )
         .map_err(|e| format!("x11 put_image: {e}"))?;
         y += rows;
     }
     Ok(())
+}
+
+/// Returns true for grab/ungrab/inferior crossing events that must NOT drop hover or cancel clicks.
+pub fn is_spurious_crossing(mode: NotifyMode, detail: NotifyDetail) -> bool {
+    matches!(mode, NotifyMode::GRAB | NotifyMode::UNGRAB) || detail == NotifyDetail::INFERIOR
+}
+
+fn point_inside_rect(r: Rectangle, x: i16, y: i16) -> bool {
+    let rx = i32::from(r.x);
+    let ry = i32::from(r.y);
+    let px = i32::from(x);
+    let py = i32::from(y);
+    px >= rx && px < rx + i32::from(r.width) && py >= ry && py < ry + i32::from(r.height)
 }
 
 fn handle_x11_event(
@@ -934,11 +1582,13 @@ fn handle_x11_event(
     keymap: &(u8, u8, Vec<u32>),
     host: &mut dyn PlatformHost,
 ) {
-    let role_for = |w: Window| -> Option<WindowRole> {
+    let window_for = |w: Window| -> Option<(WindowRole, &X11Window)> {
         if w == island.win {
-            Some(WindowRole::Island)
-        } else if dock.is_some_and(|d| d.win == w) {
-            Some(WindowRole::Dock)
+            Some((WindowRole::Island, island))
+        } else if let Some(d) = dock
+            && d.win == w
+        {
+            Some((WindowRole::Dock, d))
         } else {
             None
         }
@@ -946,7 +1596,10 @@ fn handle_x11_event(
 
     match ev {
         Event::EnterNotify(e) => {
-            if let Some(role) = role_for(e.event) {
+            if is_spurious_crossing(e.mode, e.detail) {
+                return;
+            }
+            if let Some((role, _)) = window_for(e.event) {
                 host.handle_input(PlatformInput::PointerEnter {
                     role,
                     x: f32::from(e.event_x) / scale,
@@ -955,12 +1608,15 @@ fn handle_x11_event(
             }
         }
         Event::LeaveNotify(e) => {
-            if let Some(role) = role_for(e.event) {
+            if is_spurious_crossing(e.mode, e.detail) {
+                return;
+            }
+            if let Some((role, _)) = window_for(e.event) {
                 host.handle_input(PlatformInput::PointerLeave { role });
             }
         }
         Event::MotionNotify(e) => {
-            if let Some(role) = role_for(e.event) {
+            if let Some((role, _)) = window_for(e.event) {
                 host.handle_input(PlatformInput::PointerMove {
                     role,
                     x: f32::from(e.event_x) / scale,
@@ -969,7 +1625,7 @@ fn handle_x11_event(
             }
         }
         Event::ButtonPress(e) => {
-            if let Some(role) = role_for(e.event) {
+            if let Some((role, _)) = window_for(e.event) {
                 match e.detail {
                     4 => host.handle_input(PlatformInput::Scroll {
                         role,
@@ -989,7 +1645,7 @@ fn handle_x11_event(
             }
         }
         Event::ButtonRelease(e) => {
-            if let Some(role) = role_for(e.event)
+            if let Some((role, win)) = window_for(e.event)
                 && e.detail != 4
                 && e.detail != 5
             {
@@ -999,6 +1655,12 @@ fn handle_x11_event(
                     y: f32::from(e.event_y) / scale,
                     button: u32::from(e.detail),
                 });
+                // Since UNGRAB LeaveNotify is ignored, cleanly emit PointerLeave if a drag ended outside.
+                if let Some(Some(rect)) = win.last_input_rect
+                    && !point_inside_rect(rect, e.event_x, e.event_y)
+                {
+                    host.handle_input(PlatformInput::PointerLeave { role });
+                }
             }
         }
         Event::KeyPress(e) => {
@@ -1151,6 +1813,156 @@ pub fn keysym_to_char(sym: u32) -> Option<char> {
     }
 }
 
+struct WindowMeta {
+    win: Window,
+    in_client_list: bool,
+    is_taskbar: bool,
+    is_hidden: bool,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    wm_class_raw: Vec<u8>,
+    wm_class_primary: Option<String>,
+}
+
+fn parse_wm_class_primary(raw: &[u8]) -> Option<String> {
+    let last = raw.rsplit(|&b| b == 0).find(|s| !s.is_empty())?;
+    let s = String::from_utf8_lossy(last).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Scores how well a raw `WM_CLASS` property (`instance\0class\0`) matches `target`:
+/// `2` = exact case-insensitive match on instance or class, `1` = substring match, `0` = no match.
+pub fn wm_class_match_score(raw_wm_class: &[u8], target: &str) -> u8 {
+    let target_low = target.trim().to_ascii_lowercase();
+    if target_low.is_empty() {
+        return 0;
+    }
+    let mut best = 0u8;
+    for part in raw_wm_class.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let p = String::from_utf8_lossy(part).trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if p == target_low {
+            return 2;
+        }
+        if p.contains(&target_low) || target_low.contains(&p) {
+            best = best.max(1);
+        }
+    }
+    best
+}
+
+/// Queries `_NET_ACTIVE_WINDOW`, `_NET_CLIENT_LIST`, and all per-window properties in 2 pipelined
+/// X11 round-trips instead of `3 * N` serial blocking calls. Disappeared windows are safely skipped.
+fn query_desktop_windows_pipelined(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &X11Atoms,
+    own_island: Window,
+    own_dock: Option<Window>,
+) -> (Option<Window>, Vec<WindowMeta>) {
+    // Round-trip 1: pipeline root active window + client list requests.
+    let active_cookie = conn
+        .get_property(false, root, atoms.active_window, AtomEnum::WINDOW, 0, 1)
+        .ok();
+    let list_cookie = conn
+        .get_property(false, root, atoms.client_list, AtomEnum::WINDOW, 0, 128)
+        .ok();
+
+    let active_win = active_cookie
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+        .filter(|&w| w != 0 && w != own_island && Some(w) != own_dock);
+
+    let mut targets: Vec<(Window, bool)> = Vec::new();
+    if let Some(reply) = list_cookie.and_then(|c| c.reply().ok())
+        && let Some(iter) = reply.value32()
+    {
+        for w in iter {
+            if w != 0
+                && w != own_island
+                && Some(w) != own_dock
+                && !targets.iter().any(|&(tw, _)| tw == w)
+            {
+                targets.push((w, true));
+            }
+        }
+    }
+    if let Some(aw) = active_win
+        && !targets.iter().any(|&(tw, _)| tw == aw)
+    {
+        targets.push((aw, false));
+    }
+
+    if targets.is_empty() {
+        return (active_win, Vec::new());
+    }
+
+    // Round-trip 2: send all per-window get_property requests before reading any replies.
+    let mut pending = Vec::with_capacity(targets.len());
+    for &(w, in_client_list) in &targets {
+        let c_type = conn
+            .get_property(false, w, atoms.wm_window_type, AtomEnum::ATOM, 0, 16)
+            .ok();
+        let c_state = conn
+            .get_property(false, w, atoms.wm_state, AtomEnum::ATOM, 0, 16)
+            .ok();
+        let c_class = conn
+            .get_property(false, w, atoms.wm_class, AtomEnum::STRING, 0, 64)
+            .ok();
+        let c_icccm = conn
+            .get_property(false, w, atoms.icccm_wm_state, AtomEnum::ANY, 0, 2)
+            .ok();
+        pending.push((w, in_client_list, c_type, c_state, c_class, c_icccm));
+    }
+
+    let mut metas = Vec::with_capacity(pending.len());
+    for (win, in_client_list, c_type, c_state, c_class, c_icccm) in pending {
+        let Some(class_reply) = c_class.and_then(|c| c.reply().ok()) else {
+            // Window disappeared or inaccessible; drain remaining cookies cleanly without failing.
+            let _ = c_type.and_then(|c| c.reply().ok());
+            let _ = c_state.and_then(|c| c.reply().ok());
+            let _ = c_icccm.and_then(|c| c.reply().ok());
+            continue;
+        };
+        let wtypes: Vec<u32> = c_type
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        let wm_state: Vec<u32> = c_state
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        let icccm_state = c_icccm
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()));
+
+        let is_taskbar = !wtypes.contains(&atoms.wm_window_type_desktop)
+            && !wtypes.contains(&atoms.wm_window_type_dock)
+            && !wtypes.contains(&atoms.wm_window_type_notification)
+            && !wm_state.contains(&atoms.wm_state_skip_taskbar);
+        let is_hidden = wm_state.contains(&atoms.wm_state_hidden) || icccm_state == Some(3);
+        let is_fullscreen = wm_state.contains(&atoms.wm_state_fullscreen);
+        let is_maximized = wm_state.contains(&atoms.wm_state_max_vert)
+            && wm_state.contains(&atoms.wm_state_max_horz);
+        let wm_class_primary = parse_wm_class_primary(&class_reply.value);
+
+        metas.push(WindowMeta {
+            win,
+            in_client_list,
+            is_taskbar,
+            is_hidden,
+            is_fullscreen,
+            is_maximized,
+            wm_class_raw: class_reply.value,
+            wm_class_primary,
+        });
+    }
+
+    (active_win, metas)
+}
+
 fn activate_window_by_class(
     conn: &RustConnection,
     root: Window,
@@ -1159,48 +1971,86 @@ fn activate_window_by_class(
     own_island: Window,
     own_dock: Option<Window>,
 ) {
-    let target_low = target_class.to_ascii_lowercase();
-    let Ok(c) = conn.get_property(false, root, atoms.client_list, AtomEnum::WINDOW, 0, 128) else {
-        return;
-    };
-    let Ok(reply) = c.reply() else {
-        return;
-    };
-    let Some(iter) = reply.value32() else {
-        return;
-    };
-    for w in iter {
-        if w == own_island || Some(w) == own_dock {
+    let (_, metas) = query_desktop_windows_pipelined(conn, root, atoms, own_island, own_dock);
+    let mut best: Option<(u8, bool, Window)> = None;
+    for m in &metas {
+        if !m.is_taskbar {
             continue;
         }
-        if let Some(cls) = read_wm_class(conn, w, atoms)
-            && cls.to_ascii_lowercase().contains(&target_low)
-        {
-            let ev =
-                ClientMessageEvent::new(32, w, atoms.active_window, [1, CURRENT_TIME, 0, 0, 0]);
-            let _ = conn.send_event(
-                false,
-                root,
-                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                ev,
-            );
-            raise_window(conn, w);
-            let _ = conn.flush();
-            break;
+        let score = wm_class_match_score(&m.wm_class_raw, target_class);
+        if score == 0 {
+            continue;
         }
+        let better = match best {
+            None => true,
+            Some((best_score, best_hidden, _)) => {
+                score > best_score || (score == best_score && (m.is_hidden || !best_hidden))
+            }
+        };
+        if better {
+            best = Some((score, m.is_hidden, m.win));
+        }
+    }
+
+    if let Some((_, is_hidden, w)) = best {
+        if is_hidden {
+            let _ = conn.map_window(w);
+        }
+        // Source indication 2 = pager/dock/panel (honored without focus-stealing suppression).
+        let ev = ClientMessageEvent::new(32, w, atoms.active_window, [2, CURRENT_TIME, 0, 0, 0]);
+        let _ = conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+        raise_window(conn, w);
+        let _ = conn.flush();
     }
 }
 
-fn is_taskbar_window(conn: &RustConnection, win: Window, atoms: &X11Atoms) -> bool {
-    let wtypes = read_atom_list(conn, win, atoms.wm_window_type);
-    if wtypes.contains(&atoms.wm_window_type_desktop)
-        || wtypes.contains(&atoms.wm_window_type_dock)
-        || wtypes.contains(&atoms.wm_window_type_notification)
-    {
-        return false;
+fn minimize_window_by_class(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &X11Atoms,
+    target_class: &str,
+    own_island: Window,
+    own_dock: Option<Window>,
+) {
+    let (active_win, metas) =
+        query_desktop_windows_pipelined(conn, root, atoms, own_island, own_dock);
+    let mut best: Option<(bool, u8, Window)> = None;
+    for m in &metas {
+        if !m.is_taskbar || m.is_hidden {
+            continue;
+        }
+        let score = wm_class_match_score(&m.wm_class_raw, target_class);
+        if score == 0 {
+            continue;
+        }
+        let is_active = Some(m.win) == active_win;
+        let better = match best {
+            None => true,
+            Some((best_active, best_score, _)) => {
+                (is_active && !best_active) || (is_active == best_active && score >= best_score)
+            }
+        };
+        if better {
+            best = Some((is_active, score, m.win));
+        }
     }
-    let st = read_atom_list(conn, win, atoms.wm_state);
-    !st.contains(&atoms.wm_state_skip_taskbar)
+
+    if let Some((_, _, w)) = best {
+        // ICCCM 4.1.4 XIconifyWindow wire protocol: WM_CHANGE_STATE with IconicState (3).
+        let ev = ClientMessageEvent::new(32, w, atoms.wm_change_state, [3, 0, 0, 0, 0]);
+        let _ = conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+        let _ = conn.flush();
+    }
 }
 
 fn poll_desktop_windows(
@@ -1211,67 +2061,27 @@ fn poll_desktop_windows(
     own_dock: Option<Window>,
 ) -> DesktopWindowState {
     let mut state = DesktopWindowState::default();
+    let (active_win, metas) =
+        query_desktop_windows_pipelined(conn, root, atoms, own_island, own_dock);
 
-    let active_win = conn
-        .get_property(false, root, atoms.active_window, AtomEnum::WINDOW, 0, 1)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .and_then(|r| r.value32().and_then(|mut it| it.next()));
-
-    if let Some(aw) = active_win
-        && aw != 0
-        && aw != own_island
-        && Some(aw) != own_dock
-        && is_taskbar_window(conn, aw, atoms)
-    {
-        state.active_app = read_wm_class(conn, aw, atoms);
-        let st = read_atom_list(conn, aw, atoms.wm_state);
-        state.has_fullscreen = st.contains(&atoms.wm_state_fullscreen);
-        state.has_maximized =
-            st.contains(&atoms.wm_state_max_vert) && st.contains(&atoms.wm_state_max_horz);
-    }
-
-    if let Ok(c) = conn.get_property(false, root, atoms.client_list, AtomEnum::WINDOW, 0, 128)
-        && let Ok(reply) = c.reply()
-        && let Some(iter) = reply.value32()
-    {
-        for w in iter {
-            if w == own_island || Some(w) == own_dock || !is_taskbar_window(conn, w, atoms) {
-                continue;
-            }
-            if let Some(cls) = read_wm_class(conn, w, atoms)
-                && !state.running_classes.contains(&cls)
-            {
-                state.running_classes.push(cls);
-            }
+    for m in &metas {
+        if !m.is_taskbar {
+            continue;
+        }
+        if Some(m.win) == active_win && !m.is_hidden {
+            state.active_app = m.wm_class_primary.clone();
+            state.has_fullscreen = m.is_fullscreen;
+            state.has_maximized = m.is_maximized;
+        }
+        if m.in_client_list
+            && let Some(ref cls) = m.wm_class_primary
+            && !state.running_classes.contains(cls)
+        {
+            state.running_classes.push(cls.clone());
         }
     }
 
     state
-}
-
-fn read_wm_class(conn: &RustConnection, win: Window, atoms: &X11Atoms) -> Option<String> {
-    let reply = conn
-        .get_property(false, win, atoms.wm_class, AtomEnum::STRING, 0, 64)
-        .ok()?
-        .reply()
-        .ok()?;
-    let parts: Vec<&[u8]> = reply
-        .value
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let last = parts.last()?;
-    let s = String::from_utf8_lossy(last).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
-}
-
-fn read_atom_list(conn: &RustConnection, win: Window, prop: u32) -> Vec<u32> {
-    conn.get_property(false, win, prop, AtomEnum::ATOM, 0, 32)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .and_then(|r| r.value32().map(|it| it.collect()))
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1394,5 +2204,106 @@ mod tests {
         assert_eq!(rects[0].width, 2);
         assert_eq!(rects[0].height, 3);
         assert_ne!(hash, 0);
+    }
+
+    #[test]
+    fn compute_island_y_respects_gnome_top_bar_workarea() {
+        let mon = RectI {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // GNOME 28px top bar -> workarea starts at y=28
+        let wa_bar = RectI {
+            left: 0,
+            top: 28,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(compute_island_y(mon, Some(wa_bar)), 28);
+        // No top bar -> y=0
+        assert_eq!(compute_island_y(mon, Some(mon)), 0);
+        assert_eq!(compute_island_y(mon, None), 0);
+        // Non-overlapping monitor workarea ignored
+        let other = RectI {
+            left: 1920,
+            top: 32,
+            right: 3840,
+            bottom: 1080,
+        };
+        assert_eq!(compute_island_y(mon, Some(other)), 0);
+    }
+
+    #[test]
+    fn find_active_bottom_detects_lowest_non_zero_row() {
+        let w = 10u16;
+        let h = 20u16;
+        let mut bgra = vec![0u8; usize::from(w) * usize::from(h) * 4];
+        assert_eq!(find_active_bottom(&bgra, w, h), 0);
+        // Paint a single pixel on row 7
+        bgra[(7 * usize::from(w) + 3) * 4 + 3] = 200;
+        assert_eq!(find_active_bottom(&bgra, w, h), 8);
+        // Clear row 7 -> returns 0 again
+        bgra[(7 * usize::from(w) + 3) * 4 + 3] = 0;
+        assert_eq!(find_active_bottom(&bgra, w, h), 0);
+    }
+
+    #[test]
+    fn input_rect_conversion_quantizes_and_prevents_unclickable_sliver() {
+        let a = rect_f_to_x11_input_rect(
+            Some(RectF::new(100.1, 0.0, 200.2, 5.0)),
+            600,
+            300,
+            1.0,
+            24.0,
+        );
+        let b = rect_f_to_x11_input_rect(
+            Some(RectF::new(100.4, 0.0, 200.8, 5.0)),
+            600,
+            300,
+            1.0,
+            24.0,
+        );
+        assert!(x11_rect_eq(
+            a,
+            Some(Rectangle {
+                x: 100,
+                y: 0,
+                width: 201,
+                height: 24,
+            })
+        ));
+        assert!(x11_rect_eq(a, b));
+        assert!(rect_f_to_x11_input_rect(None, 600, 300, 1.0, 24.0).is_none());
+    }
+
+    #[test]
+    fn crossing_filter_ignores_grab_ungrab_and_inferior() {
+        assert!(is_spurious_crossing(
+            NotifyMode::GRAB,
+            NotifyDetail::NONLINEAR
+        ));
+        assert!(is_spurious_crossing(
+            NotifyMode::UNGRAB,
+            NotifyDetail::ANCESTOR
+        ));
+        assert!(is_spurious_crossing(
+            NotifyMode::NORMAL,
+            NotifyDetail::INFERIOR
+        ));
+        assert!(!is_spurious_crossing(
+            NotifyMode::NORMAL,
+            NotifyDetail::NONLINEAR
+        ));
+    }
+
+    #[test]
+    fn wm_class_matching_prefers_exact_over_substring() {
+        let raw = b"Navigator\0firefox\0";
+        assert_eq!(wm_class_match_score(raw, "firefox"), 2);
+        assert_eq!(wm_class_match_score(raw, "Navigator"), 2);
+        assert_eq!(wm_class_match_score(raw, "fire"), 1);
+        assert_eq!(wm_class_match_score(raw, "chromium"), 0);
     }
 }

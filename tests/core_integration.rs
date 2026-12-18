@@ -427,3 +427,296 @@ fn settings_panel_toggles_dock_and_hide_system_bar() {
     assert_eq!(app.cfg.dock.hide_system_bar, !init_hide_sysbar);
     assert_eq!(app.panels.settings.snap.hide_system_bar, !init_hide_sysbar);
 }
+
+#[test]
+fn default_config_starts_with_dock_off_hide_sysbar_on_and_dodge_off() {
+    use linux_perch::config::DodgeMode;
+    use linux_perch::platform::DesktopWindowState;
+
+    let cfg = Config::default();
+    assert!(!cfg.dock.enabled, "Glass Dock must default to OFF");
+    assert!(
+        cfg.dock.hide_system_bar,
+        "hide_system_bar must default to ON when Dock is enabled"
+    );
+    assert_eq!(
+        cfg.island.dodge,
+        DodgeMode::Off,
+        "Island dodge must default to Off so maximized windows don't collapse it to a 5px sliver"
+    );
+
+    let (tx, rx) = EventSender::channel();
+    let mut app = App::new(cfg, tx, rx, false);
+    assert!(app.dock_spec().is_none());
+
+    app.handle_input(PlatformInput::DesktopState(DesktopWindowState {
+        active_app: Some("Firefox".into()),
+        has_fullscreen: false,
+        has_maximized: true,
+        running_classes: vec!["Firefox".into()],
+    }));
+    assert_ne!(
+        app.current_size_class(),
+        SizeClass::Slim,
+        "Maximized window must not shrink island to Slim under default DodgeMode::Off"
+    );
+}
+
+#[test]
+fn dock_start_launcher_opens_full_scrollable_app_list_and_stays_open() {
+    use linux_perch::platform::desktop::DesktopApp;
+    use linux_perch::ui::hit::Action;
+
+    let mut cfg = Config::default();
+    cfg.dock.enabled = true;
+    cfg.island.collapse_delay_ms = 20;
+    let (tx, rx) = EventSender::channel();
+    let mut app = App::new(cfg, tx, rx, false);
+
+    // Populate 12 apps in reverse order to verify alphabetical sorting and scrolling beyond 6 rows.
+    let apps: Vec<DesktopApp> = (0..12)
+        .rev()
+        .map(|i| DesktopApp {
+            id: format!("app-{i:02}"),
+            name: format!("App {i:02}"),
+            generic_name: "Utility".into(),
+            comment: String::new(),
+            exec: "/bin/true".into(),
+            icon_name: String::new(),
+            icon_path: None,
+            startup_wm_class: String::new(),
+            terminal: false,
+        })
+        .collect();
+    app.panels.search.set_apps(apps);
+    app.panels.search.query.text = "stale query".into();
+
+    // Render dock to populate hit regions and click the Start/Launcher button.
+    let _ = app.render_dock(1.0).expect("dock should render");
+    let launch_hit = app
+        .dock
+        .hits
+        .iter()
+        .find(|h| h.action == Action::DockLauncher)
+        .expect("Dock must expose Action::DockLauncher hit")
+        .rect;
+
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: launch_hit.cx(),
+        y: launch_hit.cy(),
+        button: 1,
+    });
+
+    assert!(app.open, "Clicking Dock Start must open the island");
+    assert_eq!(app.active_panel, PanelId::Search);
+    assert!(app.panels.search.launcher_mode);
+    assert!(
+        app.panels.search.query.text.is_empty(),
+        "Dock Launcher must clear stale query text"
+    );
+    assert_eq!(app.panels.search.filtered_indices.len(), 12);
+    let ordered_names: Vec<&str> = app
+        .panels
+        .search
+        .filtered_indices
+        .iter()
+        .map(|&idx| app.panels.search.apps[idx].name.as_str())
+        .collect();
+    assert_eq!(ordered_names[0], "App 00");
+    assert_eq!(ordered_names[11], "App 11");
+
+    // Must remain open past collapse_delay_ms even while pointer stays down on the dock.
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    app.tick(0.016);
+    assert!(
+        app.open,
+        "Island opened via Dock Start must not auto-collapse while cursor is on the dock"
+    );
+
+    // Draw expanded launcher to update viewport bounds, then scroll down with mouse wheel.
+    let _ = app.draw_island_frame(1.0, Some(SizeClass::Expanded), None);
+    assert_eq!(app.panels.search.scroll.offset, 0.0);
+    app.handle_input(PlatformInput::Scroll {
+        role: WindowRole::Island,
+        delta_y: 93.0,
+    });
+    assert!(
+        app.panels.search.scroll.offset > 0.0,
+        "Mouse wheel must scroll the Launcher app list"
+    );
+}
+
+#[test]
+fn click_to_open_island_does_not_auto_collapse_even_after_prior_leave() {
+    let mut cfg = Config::default();
+    cfg.island.collapse_delay_ms = 20;
+    let (tx, rx) = EventSender::channel();
+    let mut app = App::new(cfg, tx, rx, false);
+    let (surf_w, _, _, _, _) = app.draw_island_frame(1.0, None, None);
+    let cx = surf_w as f32 * 0.5;
+
+    // Simulate stray enter+leave followed by a click on the collapsed pill.
+    app.handle_input(PlatformInput::PointerEnter {
+        role: WindowRole::Island,
+        x: cx,
+        y: 16.0,
+    });
+    app.handle_input(PlatformInput::PointerLeave {
+        role: WindowRole::Island,
+    });
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Island,
+        x: cx,
+        y: 16.0,
+        button: 1,
+    });
+    assert!(app.open);
+
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    app.tick(0.016);
+    assert!(
+        app.open,
+        "Clicking collapsed island must keep it open without bouncing shut"
+    );
+
+    // Right-click closes it cleanly.
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Island,
+        x: cx,
+        y: 16.0,
+        button: 3,
+    });
+    assert!(!app.open);
+}
+
+#[test]
+fn dock_click_minimizes_active_window_and_activates_inactive_window() {
+    use linux_perch::platform::{DesktopWindowState, WindowAction};
+    use linux_perch::ui::hit::Action;
+
+    let mut cfg = Config::default();
+    cfg.dock.enabled = true;
+    cfg.dock.pins = vec![];
+    let (tx, rx) = EventSender::channel();
+    let mut app = App::new(cfg, tx, rx, false);
+
+    app.handle_input(PlatformInput::DesktopState(DesktopWindowState {
+        active_app: Some("DemoClient".into()),
+        has_fullscreen: false,
+        has_maximized: false,
+        running_classes: vec!["DemoClient".into()],
+    }));
+
+    let _ = app.render_dock(1.0).expect("dock renders");
+    let item_idx = app
+        .dock
+        .items
+        .iter()
+        .position(|it| it.wm_class.as_deref() == Some("DemoClient"))
+        .expect("DemoClient must appear in dock items");
+    assert!(app.dock.items[item_idx].running && app.dock.items[item_idx].active);
+
+    let icon_rect = app
+        .dock
+        .hits
+        .iter()
+        .find(|h| h.action == Action::DockLaunchApp(item_idx))
+        .expect("Dock item hit region missing")
+        .rect;
+
+    // 1. Clicking active running item minimizes it.
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: icon_rect.cx(),
+        y: icon_rect.cy(),
+        button: 1,
+    });
+    assert_eq!(
+        app.take_pending_window_action(),
+        Some(WindowAction::Minimize("DemoClient".into()))
+    );
+
+    // 2. Clicking the now-inactive item restores/activates it.
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: icon_rect.cx(),
+        y: icon_rect.cy(),
+        button: 1,
+    });
+    assert_eq!(
+        app.take_pending_window_action(),
+        Some(WindowAction::Activate("DemoClient".into()))
+    );
+
+    // 3. When WM reports minimized window (active_app=None, still running), click emits Activate.
+    app.handle_input(PlatformInput::DesktopState(DesktopWindowState {
+        active_app: None,
+        has_fullscreen: false,
+        has_maximized: false,
+        running_classes: vec!["DemoClient".into()],
+    }));
+    let _ = app.render_dock(1.0).expect("dock renders");
+    assert!(app.dock.items[item_idx].running && !app.dock.items[item_idx].active);
+    app.handle_input(PlatformInput::ButtonPress {
+        role: WindowRole::Dock,
+        x: icon_rect.cx(),
+        y: icon_rect.cy(),
+        button: 1,
+    });
+    assert_eq!(
+        app.take_pending_window_action(),
+        Some(WindowAction::Activate("DemoClient".into()))
+    );
+}
+
+#[test]
+fn settings_toggle_dock_emits_sync_system_bar_for_enable_and_disable() {
+    use linux_perch::config;
+    use linux_perch::panels::PanelCtx;
+    use linux_perch::panels::settings::SettingsPanel;
+    use linux_perch::ui::hit::Action;
+
+    struct ConfigGuard {
+        path: std::path::PathBuf,
+        prev: Option<Vec<u8>>,
+    }
+    impl Drop for ConfigGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(bytes) => {
+                    let _ = fs::write(&self.path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
+    let cfg_path = config::config_path();
+    let _guard = ConfigGuard {
+        prev: fs::read(&cfg_path).ok(),
+        path: cfg_path,
+    };
+
+    let (tx, rx) = EventSender::channel();
+    let mut cfg = Config::default();
+    let theme = ThemeColors::preset("midnight");
+    let mut panel = SettingsPanel::default();
+    let mut ctx = PanelCtx {
+        cfg: &mut cfg,
+        tx: &tx,
+        theme: &theme,
+        lang: Lang::En,
+    };
+
+    assert!(!ctx.cfg.dock.enabled && ctx.cfg.dock.hide_system_bar);
+    assert!(panel.on_action(&Action::SettingsToggleDock, &mut ctx));
+    assert!(ctx.cfg.dock.enabled);
+    assert!(matches!(rx.try_recv(), Ok(AppEvent::SyncSystemBar(true))));
+
+    assert!(panel.on_action(&Action::SettingsToggleDock, &mut ctx));
+    assert!(!ctx.cfg.dock.enabled);
+    assert!(matches!(rx.try_recv(), Ok(AppEvent::SyncSystemBar(false))));
+}

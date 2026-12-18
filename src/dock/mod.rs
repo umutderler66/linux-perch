@@ -208,6 +208,7 @@ impl GlassDock {
         let mut represented_classes: Vec<String> = Vec::new();
         let mut used_desktop_indices: Vec<usize> = Vec::new();
         let mut matched_default_count = 0usize;
+        let mut active_assigned = false;
 
         for (i, pin) in cfg.pins.iter().enumerate() {
             let low = pin.to_ascii_lowercase();
@@ -218,14 +219,26 @@ impl GlassDock {
             let extra_wm = matched
                 .map(|(_, a)| a.startup_wm_class.as_str())
                 .unwrap_or("");
-            let matches_pin = |c: &str| {
-                class_matches_aliases(c, aliases)
-                    || (!extra_wm.is_empty() && c.eq_ignore_ascii_case(extra_wm))
+            let matches_pin = |c: &str| match matched {
+                Some((_, app)) => desktop_app_matches_class(app, c, aliases),
+                None => class_matches_aliases(c, aliases),
             };
 
-            let matched_cls = running_classes.iter().find(|c| matches_pin(c)).cloned();
+            let active_matches = if !active_assigned {
+                active_class.filter(|ac| matches_pin(ac))
+            } else {
+                None
+            };
+            let matched_cls = active_matches
+                .and_then(|ac| running_classes.iter().find(|c| c.eq_ignore_ascii_case(ac)))
+                .or_else(|| running_classes.iter().find(|c| matches_pin(c)))
+                .cloned()
+                .or_else(|| active_matches.map(ToString::to_string));
             let running = matched_cls.is_some();
-            let active = active_class.is_some_and(matches_pin);
+            let active = active_matches.is_some() && running;
+            if active {
+                active_assigned = true;
+            }
 
             if is_default_preset && matched.is_none() && !running {
                 continue;
@@ -234,11 +247,25 @@ impl GlassDock {
                 matched_default_count += 1;
             }
 
+            for rc in running_classes {
+                if matches_pin(rc) {
+                    let rc_low = rc.to_ascii_lowercase();
+                    if !represented_classes.contains(&rc_low) {
+                        represented_classes.push(rc_low);
+                    }
+                }
+            }
             if let Some(ref mc) = matched_cls {
-                represented_classes.push(mc.to_ascii_lowercase());
+                let mc_low = mc.to_ascii_lowercase();
+                if !represented_classes.contains(&mc_low) {
+                    represented_classes.push(mc_low);
+                }
             }
             if !extra_wm.is_empty() {
-                represented_classes.push(extra_wm.to_ascii_lowercase());
+                let ew_low = extra_wm.to_ascii_lowercase();
+                if !represented_classes.contains(&ew_low) {
+                    represented_classes.push(ew_low);
+                }
             }
 
             let (name, desktop_idx, icon_rgba, item_id) = match matched {
@@ -292,9 +319,13 @@ impl GlassDock {
             }
             let cls_low = cls.to_ascii_lowercase();
             if represented_classes.iter().any(|r| r == &cls_low)
-                || next
-                    .iter()
-                    .any(|it| cls_low.contains(&it.id) || it.id.contains(&cls_low))
+                || next.iter().any(|it| {
+                    it.id.eq_ignore_ascii_case(&cls_low)
+                        || it
+                            .wm_class
+                            .as_deref()
+                            .is_some_and(|w| w.eq_ignore_ascii_case(cls))
+                })
             {
                 continue;
             }
@@ -308,7 +339,11 @@ impl GlassDock {
                 }
                 None => (cls.clone(), None, None),
             };
-            let active = active_class.is_some_and(|a| a.eq_ignore_ascii_case(cls));
+            let active =
+                !active_assigned && active_class.is_some_and(|a| a.eq_ignore_ascii_case(cls));
+            if active {
+                active_assigned = true;
+            }
             let color_idx = next.len();
             next.push(DockAppItem {
                 id: cls_low.clone(),
@@ -453,6 +488,12 @@ impl GlassDock {
 
         // Launcher grid button
         let launch_r = RectF::new(x, cy - 16.0, 32.0, 32.0);
+        if self
+            .hover_pos
+            .is_some_and(|(hx, hy)| launch_r.contains(hx, hy))
+        {
+            p.fill_rounded_rect(launch_r, 9.0, theme.card_hover);
+        }
         icons::draw_icon(p, Icon::AppsGrid, launch_r.inset(5.0), theme.accent);
         self.hits
             .push(HitRegion::new(launch_r, Action::DockLauncher));
@@ -460,6 +501,12 @@ impl GlassDock {
 
         // Search button
         let search_r = RectF::new(x, cy - 16.0, 32.0, 32.0);
+        if self
+            .hover_pos
+            .is_some_and(|(hx, hy)| search_r.contains(hx, hy))
+        {
+            p.fill_rounded_rect(search_r, 9.0, theme.card_hover);
+        }
         icons::draw_icon(p, Icon::Search, search_r.inset(5.0), theme.text);
         self.hits.push(HitRegion::new(search_r, Action::DockSearch));
         x = search_r.right() + 14.0;
@@ -660,12 +707,24 @@ impl GlassDock {
         let mut y = pill.y + 12.0;
 
         let launch_r = RectF::new(cx - 16.0, y, 32.0, 32.0);
+        if self
+            .hover_pos
+            .is_some_and(|(hx, hy)| launch_r.contains(hx, hy))
+        {
+            p.fill_rounded_rect(launch_r, 9.0, theme.card_hover);
+        }
         icons::draw_icon(p, Icon::AppsGrid, launch_r.inset(5.0), theme.accent);
         self.hits
             .push(HitRegion::new(launch_r, Action::DockLauncher));
         y += 38.0;
 
         let search_r = RectF::new(cx - 16.0, y, 32.0, 32.0);
+        if self
+            .hover_pos
+            .is_some_and(|(hx, hy)| search_r.contains(hx, hy))
+        {
+            p.fill_rounded_rect(search_r, 9.0, theme.card_hover);
+        }
         icons::draw_icon(p, Icon::Search, search_r.inset(5.0), theme.text);
         self.hits.push(HitRegion::new(search_r, Action::DockSearch));
         y += 40.0;
@@ -1003,6 +1062,68 @@ fn match_desktop_app<'a>(
     None
 }
 
+fn alias_matches_desktop_app(app: &DesktopApp, alias: &str) -> bool {
+    let exec_bin = std::path::Path::new(app.exec.split_whitespace().next().unwrap_or(""))
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let suffix = format!(".{alias}");
+    app.id == alias
+        || app.id.rsplit('.').next() == Some(alias)
+        || app.id.ends_with(&suffix)
+        || app.id.split(['.', '-', '_']).any(|seg| seg == alias)
+        || (!app.startup_wm_class.is_empty()
+            && (app.startup_wm_class.eq_ignore_ascii_case(alias)
+                || app
+                    .startup_wm_class
+                    .to_ascii_lowercase()
+                    .split(['.', '-', '_', ' '])
+                    .any(|seg| seg == alias)))
+        || exec_bin.eq_ignore_ascii_case(alias)
+        || app.name.eq_ignore_ascii_case(alias)
+        || app
+            .name
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .any(|w| w == alias)
+}
+
+fn desktop_app_matches_class(app: &DesktopApp, wm_class: &str, aliases: &[&str]) -> bool {
+    let c = wm_class.to_ascii_lowercase();
+    if !app.startup_wm_class.is_empty() {
+        let swm = app.startup_wm_class.to_ascii_lowercase();
+        if c == swm || c.split(['.', '-', '_', ' ']).any(|seg| seg == swm) {
+            return true;
+        }
+    }
+    if c == app.id {
+        return true;
+    }
+    if let Some(leaf) = app.id.rsplit('.').next()
+        && leaf.len() >= 3
+        && !matches!(leaf, "app" | "client" | "desktop" | "gui")
+        && class_matches_aliases(wm_class, &[leaf])
+    {
+        return true;
+    }
+    if let Some(exec_bin) = std::path::Path::new(app.exec.split_whitespace().next().unwrap_or(""))
+        .file_name()
+        .and_then(|s| s.to_str())
+    {
+        let bin = exec_bin.to_ascii_lowercase();
+        if bin.len() >= 3
+            && !matches!(bin.as_str(), "env" | "sh" | "bash" | "flatpak" | "snap")
+            && class_matches_aliases(wm_class, &[bin.as_str()])
+        {
+            return true;
+        }
+    }
+    aliases
+        .iter()
+        .filter(|alias| alias_matches_desktop_app(app, alias))
+        .any(|alias| class_matches_aliases(wm_class, &[*alias]))
+}
+
 fn class_matches_aliases(wm_class: &str, aliases: &[&str]) -> bool {
     let c = wm_class.to_ascii_lowercase();
     aliases.iter().any(|a| {
@@ -1012,7 +1133,7 @@ fn class_matches_aliases(wm_class: &str, aliases: &[&str]) -> bool {
     })
 }
 
-fn app_badge_color(idx: usize, id: &str) -> Rgba {
+pub(crate) fn app_badge_color(idx: usize, id: &str) -> Rgba {
     if id.contains("file") || id.contains("nautilus") || id.contains("dolphin") {
         return Rgba(245, 180, 38, 255);
     }
@@ -1048,7 +1169,7 @@ fn app_badge_color(idx: usize, id: &str) -> Rgba {
     palette[(hash as usize) % palette.len()]
 }
 
-fn app_badge_icon(id: &str) -> Icon {
+pub(crate) fn app_badge_icon(id: &str) -> Icon {
     if id.contains("file") || id.contains("nautilus") || id.contains("dolphin") {
         Icon::Folder
     } else if id.contains("firefox") || id.contains("chrom") || id.contains("brave") {
@@ -1120,6 +1241,66 @@ mod tests {
         assert_eq!(dock.items[0].id, "code_code");
         assert!(dock.items[0].running);
         assert!(dock.items[0].active);
+    }
+
+    #[test]
+    fn active_window_tracking_is_exclusive_and_clears_when_minimized() {
+        let firefox = DesktopApp {
+            id: "firefox".into(),
+            name: "Firefox".into(),
+            generic_name: "Web Browser".into(),
+            comment: String::new(),
+            exec: "/usr/bin/firefox".into(),
+            icon_name: "firefox".into(),
+            icon_path: None,
+            startup_wm_class: "firefox".into(),
+            terminal: false,
+        };
+        let chrome = DesktopApp {
+            id: "google-chrome".into(),
+            name: "Google Chrome".into(),
+            generic_name: "Web Browser".into(),
+            comment: String::new(),
+            exec: "/usr/bin/google-chrome-stable".into(),
+            icon_name: "google-chrome".into(),
+            icon_path: None,
+            startup_wm_class: "Google-chrome".into(),
+            terminal: false,
+        };
+        let apps = [firefox, chrome];
+        let cfg = DockCfg::default();
+        let mut dock = GlassDock::new();
+
+        // Both Firefox (pinned) and Chrome (unpinned) running; Chrome is active.
+        dock.sync_pins_and_running(
+            &cfg,
+            &apps,
+            &["firefox".into(), "Google-chrome".into()],
+            Some("Google-chrome"),
+        );
+        let active_items: Vec<&DockAppItem> = dock.items.iter().filter(|i| i.active).collect();
+        assert_eq!(active_items.len(), 1);
+        assert_eq!(active_items[0].wm_class.as_deref(), Some("Google-chrome"));
+        let ff = dock.items.iter().find(|i| i.id == "firefox").unwrap();
+        assert!(ff.running);
+        assert!(!ff.active);
+        assert_eq!(ff.wm_class.as_deref(), Some("firefox"));
+
+        // When Chrome is minimized (no active window), it stays running with active=false
+        dock.sync_pins_and_running(
+            &cfg,
+            &apps,
+            &["firefox".into(), "Google-chrome".into()],
+            None,
+        );
+        assert!(dock.items.iter().all(|i| !i.active));
+        let gc = dock
+            .items
+            .iter()
+            .find(|i| i.wm_class.as_deref() == Some("Google-chrome"))
+            .unwrap();
+        assert!(gc.running);
+        assert!(!gc.active);
     }
 
     #[test]

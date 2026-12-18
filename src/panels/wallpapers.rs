@@ -1,7 +1,9 @@
 //! Wallpapers tab: curated sections, dominant theme color extraction, and native Linux wallpaper setter.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use crate::config::{self, Backdrop, Rgba, ThemeColors};
 use crate::events::{AppEvent, EventSender};
@@ -13,6 +15,8 @@ use crate::ui::hit::{Action, HitRegion};
 use crate::ui::icons::{self, Icon};
 use crate::ui::painter::{FontWeight, Painter, TextAlign};
 
+type ThumbCache = Arc<Mutex<HashMap<PathBuf, (Vec<u8>, u32, u32)>>>;
+
 #[derive(Clone)]
 pub struct WallpaperEntry {
     pub title: String,
@@ -20,12 +24,16 @@ pub struct WallpaperEntry {
     pub thumb_rgba: Vec<u8>,
     pub thumb_w: u32,
     pub thumb_h: u32,
+    pub palette: Option<(Rgba, Rgba)>,
 }
 
 pub struct WallpapersPanel {
     pub section: String,
     pub entries: Vec<WallpaperEntry>,
     loading: bool,
+    applied_path: Option<PathBuf>,
+    thumb_cache: ThumbCache,
+    online_by_section: HashMap<String, Vec<WallpaperEntry>>,
 }
 
 impl Default for WallpapersPanel {
@@ -40,6 +48,9 @@ impl WallpapersPanel {
             section: "calm".to_string(),
             entries: Vec::new(),
             loading: false,
+            applied_path: None,
+            thumb_cache: Arc::new(Mutex::new(HashMap::new())),
+            online_by_section: HashMap::new(),
         };
         s.load_local_or_procedural();
         s
@@ -47,23 +58,25 @@ impl WallpapersPanel {
 
     fn load_local_or_procedural(&mut self) {
         let dir = config::data_dir().join("wallpapers");
-        let _ = std::fs::create_dir_all(&dir);
         let palettes = palettes_for_section(&self.section);
-        self.entries = palettes
-            .into_iter()
-            .enumerate()
-            .map(|(i, (title, c1, c2))| {
-                let path = dir.join(format!("{}-{}.png", self.section, i + 1));
-                let (rgba, w, h) = make_gradient_thumb(160, 100, c1, c2);
-                WallpaperEntry {
-                    title: title.to_string(),
-                    path,
-                    thumb_rgba: rgba,
-                    thumb_w: w,
-                    thumb_h: h,
-                }
-            })
-            .collect();
+        let mut list = Vec::with_capacity(6);
+        if let Some(online) = self.online_by_section.get(&self.section) {
+            list.extend(online.iter().cloned());
+        }
+        for (i, (title, c1, c2)) in palettes.into_iter().enumerate() {
+            let path = dir.join(format!("{}-{}.png", self.section, i + 1));
+            let (rgba, w, h) = make_gradient_thumb(160, 100, c1, c2);
+            list.push(WallpaperEntry {
+                title: title.to_string(),
+                path,
+                thumb_rgba: rgba,
+                thumb_w: w,
+                thumb_h: h,
+                palette: Some((c1, c2)),
+            });
+        }
+        list.truncate(6);
+        self.entries = list;
     }
 
     fn fetch_online(&mut self, tx: EventSender) {
@@ -73,6 +86,7 @@ impl WallpapersPanel {
         self.loading = true;
         let section = self.section.clone();
         let dir = config::data_dir().join("wallpapers");
+        let thumbs = Arc::clone(&self.thumb_cache);
         std::thread::Builder::new()
             .name("wallpapers".into())
             .spawn(move || {
@@ -93,7 +107,18 @@ impl WallpapersPanel {
                         let _ = std::fs::write(&dest, &bytes);
                     }
                     if dest.exists() {
-                        paths.push((format!("{section} #{i}"), dest));
+                        // Decode & resize thumbnail OFF the UI thread!
+                        let need_thumb = thumbs.lock().ok().is_none_or(|g| !g.contains_key(&dest));
+                        if need_thumb && let Ok(img) = image::open(&dest) {
+                            let thumb =
+                                img.resize_exact(160, 100, image::imageops::FilterType::Triangle);
+                            if let Ok(mut guard) = thumbs.lock() {
+                                guard.insert(dest.clone(), (thumb.to_rgba8().into_raw(), 160, 100));
+                            }
+                        }
+                        if thumbs.lock().ok().is_some_and(|g| g.contains_key(&dest)) {
+                            paths.push((format!("{section} #{i}"), dest));
+                        }
                     }
                 }
                 tx.send(AppEvent::WallpapersFetched { section, paths });
@@ -124,9 +149,9 @@ impl Panel for WallpapersPanel {
             ("daily", i18n::t(lang, "wall.daily")),
         ];
         let mut sx = area.x;
+        let pill_w = ((area.w - 34.0 - 4.0 * 6.0) / 5.0).clamp(58.0, 72.0);
         for (id, label) in sections {
-            let w = 72.0;
-            let r = RectF::new(sx, area.y, w, 24.0);
+            let r = RectF::new(sx, area.y, pill_w, 24.0);
             let active = self.section == id;
             p.fill_rounded_rect(r, 8.0, if active { theme.accent } else { theme.card_bg });
             p.draw_text(
@@ -142,19 +167,36 @@ impl Panel for WallpapersPanel {
                 TextAlign::Center,
             );
             hits.push(HitRegion::new(r, Action::WallpaperSection(id.to_string())));
-            sx += w + 8.0;
+            sx += pill_w + 6.0;
         }
 
         let ref_r = RectF::new(area.right() - 26.0, area.y, 26.0, 24.0);
-        p.fill_rounded_rect(ref_r, 8.0, theme.card_bg);
-        icons::draw_icon(p, Icon::Refresh, ref_r.inset(5.0), theme.text);
+        p.fill_rounded_rect(
+            ref_r,
+            8.0,
+            if self.loading {
+                theme.accent.scale_alpha(0.28)
+            } else {
+                theme.card_bg
+            },
+        );
+        icons::draw_icon(
+            p,
+            Icon::Refresh,
+            ref_r.inset(5.0),
+            if self.loading {
+                theme.accent
+            } else {
+                theme.text
+            },
+        );
         hits.push(HitRegion::new(ref_r, Action::WallpaperRefresh));
 
         let cols = 3usize;
         let gap = 10.0;
         let card_w = (area.w - gap * (cols as f32 - 1.0)) / cols as f32;
-        let card_h = 82.0;
         let top_y = area.y + 34.0;
+        let card_h = ((area.bottom() - top_y - gap) * 0.5).clamp(58.0, 82.0);
 
         for (i, w) in self.entries.iter().take(6).enumerate() {
             let col = i % cols;
@@ -165,9 +207,22 @@ impl Panel for WallpapersPanel {
                 card_w,
                 card_h,
             );
+            if card.bottom() > area.bottom() + 2.0 {
+                continue;
+            }
             p.draw_image_rounded(card, 11.0, &w.thumb_rgba, w.thumb_w, w.thumb_h);
-            p.stroke_rounded_rect(card, 11.0, 1.0, theme.border);
-            let bar = RectF::new(card.x + 6.0, card.bottom() - 22.0, card.w - 12.0, 17.0);
+            let is_applied = self.applied_path.as_ref() == Some(&w.path);
+            p.stroke_rounded_rect(
+                card,
+                11.0,
+                if is_applied { 2.0 } else { 1.0 },
+                if is_applied {
+                    theme.accent
+                } else {
+                    theme.border
+                },
+            );
+            let bar = RectF::new(card.x + 6.0, card.bottom() - 21.0, card.w - 12.0, 16.0);
             p.fill_rounded_rect(bar, 6.0, Rgba(12, 12, 18, 175));
             p.draw_text(
                 bar,
@@ -181,7 +236,7 @@ impl Panel for WallpapersPanel {
         }
     }
 
-    fn on_action(&mut self, action: &Action, _ctx: &mut PanelCtx) -> bool {
+    fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
         match action {
             Action::WallpaperSection(sec) => {
                 self.section = sec.clone();
@@ -189,30 +244,24 @@ impl Panel for WallpapersPanel {
                 true
             }
             Action::WallpaperRefresh => {
-                self.fetch_online(_ctx.tx.clone());
+                self.fetch_online(ctx.tx.clone());
                 true
             }
             Action::WallpaperApply(path) => {
-                if let Some((idx, entry)) = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .find(|(_, e)| &e.path == path)
-                {
+                if let Some(entry) = self.entries.iter().find(|e| &e.path == path) {
                     let colors = extract_theme_from_rgba(&entry.thumb_rgba);
                     config::set_wallpaper_theme(colors);
+                    self.applied_path = Some(path.clone());
                     let dest = path.clone();
-                    let section = self.section.clone();
-                    let is_procedural = dest.extension().and_then(|e| e.to_str()) == Some("png");
+                    let palette = entry.palette;
                     std::thread::Builder::new()
                         .name("wall-apply".into())
                         .spawn(move || {
-                            if is_procedural && !dest.exists() {
-                                let palettes = palettes_for_section(&section);
-                                if let Some((_, c1, c2)) = palettes.get(idx) {
-                                    let (rgba, w, h) = make_gradient_thumb(1920, 1080, *c1, *c2);
-                                    let _ = save_rgba_png(&dest, &rgba, w, h);
-                                }
+                            if let Some((c1, c2)) = palette
+                                && !dest.exists()
+                            {
+                                let (rgba, w, h) = make_gradient_thumb(1920, 1080, c1, c2);
+                                let _ = save_rgba_png(&dest, &rgba, w, h);
                             }
                             apply_linux_wallpaper(&dest);
                         })
@@ -225,26 +274,30 @@ impl Panel for WallpapersPanel {
     }
 
     fn on_event(&mut self, event: &AppEvent, _ctx: &mut PanelCtx) -> bool {
-        if let AppEvent::WallpapersFetched { section, paths } = event
-            && *section == self.section
-        {
+        if let AppEvent::WallpapersFetched { section, paths } = event {
             self.loading = false;
-            for (title, path) in paths {
-                if let Ok(img) = image::open(path) {
-                    let thumb = img.resize_exact(160, 100, image::imageops::FilterType::Triangle);
-                    self.entries.insert(
-                        0,
-                        WallpaperEntry {
+            let mut fetched = Vec::new();
+            if let Ok(guard) = self.thumb_cache.lock() {
+                for (title, path) in paths {
+                    if let Some((rgba, w, h)) = guard.get(path) {
+                        fetched.push(WallpaperEntry {
                             title: title.clone(),
                             path: path.clone(),
-                            thumb_rgba: thumb.to_rgba8().into_raw(),
-                            thumb_w: 160,
-                            thumb_h: 100,
-                        },
-                    );
+                            thumb_rgba: rgba.clone(),
+                            thumb_w: *w,
+                            thumb_h: *h,
+                            palette: None,
+                        });
+                    }
                 }
             }
-            self.entries.truncate(6);
+            if !fetched.is_empty() {
+                self.online_by_section.insert(section.clone(), fetched);
+            }
+            if *section == self.section {
+                self.load_local_or_procedural();
+                return true;
+            }
             return true;
         }
         false
@@ -423,13 +476,26 @@ pub fn extract_theme_from_rgba(rgba: &[u8]) -> ThemeColors {
 fn apply_linux_wallpaper(path: &Path) {
     let p = path.display().to_string();
     if command_exists("swww") {
-        let _ = Command::new("swww").args(["img", &p]).spawn();
+        let _ = Command::new("swww")
+            .args(["img", &p])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     } else if command_exists("plasma-apply-wallpaperimage") {
-        let _ = Command::new("plasma-apply-wallpaperimage").arg(&p).spawn();
+        let _ = Command::new("plasma-apply-wallpaperimage")
+            .arg(&p)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     } else if command_exists("gsettings") {
         let uri = format!("file://{p}");
         let _ = Command::new("gsettings")
             .args(["set", "org.gnome.desktop.background", "picture-uri", &uri])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn();
         let _ = Command::new("gsettings")
             .args([
@@ -438,9 +504,17 @@ fn apply_linux_wallpaper(path: &Path) {
                 "picture-uri-dark",
                 &uri,
             ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn();
     } else if command_exists("feh") {
-        let _ = Command::new("feh").args(["--bg-fill", &p]).spawn();
+        let _ = Command::new("feh")
+            .args(["--bg-fill", &p])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 }
 

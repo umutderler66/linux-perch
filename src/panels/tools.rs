@@ -91,12 +91,11 @@ impl Panel for ToolsPanel {
         }
 
         // Bottom section: Local File Converter
-        let conv_card = RectF::new(
-            area.x,
-            shot_card.bottom() + 12.0,
-            area.w,
-            area.bottom() - shot_card.bottom() - 12.0,
-        );
+        let conv_h = area.bottom() - shot_card.bottom() - 12.0;
+        if conv_h < 76.0 {
+            return;
+        }
+        let conv_card = RectF::new(area.x, shot_card.bottom() + 12.0, area.w, conv_h);
         p.fill_rounded_rect(conv_card, 13.0, theme.card_bg);
         p.stroke_rounded_rect(conv_card, 13.0, 1.0, theme.border);
         icons::draw_icon(
@@ -181,30 +180,52 @@ impl Panel for ToolsPanel {
     }
 
     fn on_action(&mut self, action: &Action, ctx: &mut PanelCtx) -> bool {
+        let lang = ctx.lang;
         match action {
             Action::ToolsScreenshotArea => {
-                spawn_screenshot("area", ctx.tx.clone());
-                self.status = Some("Capturing area…".into());
+                spawn_screenshot("area", lang, ctx.tx.clone());
+                self.status = Some(
+                    if lang == Lang::Tr {
+                        "Alan yakalanıyor…"
+                    } else {
+                        "Capturing area…"
+                    }
+                    .into(),
+                );
                 true
             }
             Action::ToolsScreenshotWindow => {
-                spawn_screenshot("window", ctx.tx.clone());
-                self.status = Some("Capturing window…".into());
+                spawn_screenshot("window", lang, ctx.tx.clone());
+                self.status = Some(
+                    if lang == Lang::Tr {
+                        "Pencere yakalanıyor…"
+                    } else {
+                        "Capturing window…"
+                    }
+                    .into(),
+                );
                 true
             }
             Action::ToolsScreenshotFull => {
-                spawn_screenshot("full", ctx.tx.clone());
-                self.status = Some("Capturing screen…".into());
+                spawn_screenshot("full", lang, ctx.tx.clone());
+                self.status = Some(
+                    if lang == Lang::Tr {
+                        "Ekran yakalanıyor…"
+                    } else {
+                        "Capturing screen…"
+                    }
+                    .into(),
+                );
                 true
             }
             Action::ToolsPickFile => {
                 let tx = ctx.tx.clone();
                 std::thread::Builder::new()
                     .name("tools-pick".into())
-                    .spawn(move || {
-                        if let Some(p) = pick_single_file() {
-                            tx.send(AppEvent::ToolsFilePicked(p));
-                        }
+                    .spawn(move || match pick_single_file() {
+                        Ok(Some(p)) => tx.send(AppEvent::ToolsFilePicked(p)),
+                        Ok(None) => {}
+                        Err(msg) => tx.send(AppEvent::ToolsStatus(msg)),
                     })
                     .ok();
                 true
@@ -213,8 +234,12 @@ impl Panel for ToolsPanel {
                 if let Some(src) = self.staged_file.clone() {
                     let ext_s = ext.clone();
                     let tx = ctx.tx.clone();
-                    let prefix = i18n::t(ctx.lang, "tools.converted").to_string();
-                    self.status = Some(format!("Converting to .{ext_s}…"));
+                    let prefix = i18n::t(lang, "tools.converted").to_string();
+                    self.status = Some(if lang == Lang::Tr {
+                        format!(".{ext_s} formatına dönüştürülüyor…")
+                    } else {
+                        format!("Converting to .{ext_s}…")
+                    });
                     std::thread::Builder::new()
                         .name("tools-convert".into())
                         .spawn(move || {
@@ -228,9 +253,11 @@ impl Panel for ToolsPanel {
                             tx.send(AppEvent::ToolsStatus(msg));
                         })
                         .ok();
-                    return true;
+                    true
+                } else {
+                    self.status = Some(i18n::t(lang, "tools.pick_file").to_string());
+                    true
                 }
-                false
             }
             _ => false,
         }
@@ -251,42 +278,52 @@ impl Panel for ToolsPanel {
     }
 }
 
-fn spawn_screenshot(mode: &'static str, tx: crate::events::EventSender) {
+fn spawn_screenshot(mode: &'static str, lang: Lang, tx: crate::events::EventSender) {
     std::thread::Builder::new()
         .name("screenshot".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_millis(250));
-            let res = take_screenshot(mode);
+            let res = take_screenshot(mode, lang);
             tx.send(AppEvent::ToolsStatus(res));
         })
         .ok();
 }
 
-fn pick_single_file() -> Option<PathBuf> {
-    if command_exists("zenity")
-        && let Ok(out) = Command::new("zenity")
+fn pick_single_file() -> Result<Option<PathBuf>, String> {
+    if command_exists("zenity") {
+        if let Ok(out) = Command::new("zenity")
             .args(["--file-selection", "--title=Select file"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
-        && out.status.success()
-    {
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
+            && out.status.success()
+        {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Ok(Some(PathBuf::from(p)));
+            }
         }
+        return Ok(None);
     }
-    if command_exists("kdialog")
-        && let Ok(out) = Command::new("kdialog").arg("--getopenfilename").output()
-        && out.status.success()
-    {
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
+    if command_exists("kdialog") {
+        if let Ok(out) = Command::new("kdialog")
+            .arg("--getopenfilename")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Ok(Some(PathBuf::from(p)));
+            }
         }
+        return Ok(None);
     }
-    None
+    Err("Install zenity or kdialog to pick files (or drag & drop)".into())
 }
 
-fn take_screenshot(mode: &str) -> String {
+fn take_screenshot(mode: &str, lang: Lang) -> String {
     let dir = dirs::picture_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("LinuxPerch");
@@ -304,27 +341,33 @@ fn take_screenshot(mode: &str) -> String {
 
     if command_exists("grim") {
         if mode == "area" && command_exists("slurp") {
-            let geom = Command::new("slurp").output().ok();
+            let geom = Command::new("slurp")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok();
             if let Some(g) = geom
                 && g.status.success()
             {
                 let region = String::from_utf8_lossy(&g.stdout).trim().to_string();
                 let st = Command::new("grim")
                     .args(["-g", &region, &out_s])
+                    .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
-                if st.is_ok_and(|s| s.success()) {
+                if st.is_ok_and(|s| s.success()) && out.exists() {
                     return out_s;
                 }
             }
         }
         let st = Command::new("grim")
             .arg(&out_s)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if st.is_ok_and(|s| s.success()) {
+        if st.is_ok_and(|s| s.success()) && out.exists() {
             return out_s;
         }
     }
@@ -334,10 +377,15 @@ fn take_screenshot(mode: &str) -> String {
             "window" => "-a",
             _ => "-f",
         };
-        let _ = Command::new("spectacle")
+        let st = Command::new("spectacle")
             .args(["-b", flag, "-o", &out_s])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
-        return out_s;
+        if st.is_ok_and(|s| s.success()) && out.exists() {
+            return out_s;
+        }
     }
     if command_exists("gnome-screenshot") {
         let flag = match mode {
@@ -345,10 +393,15 @@ fn take_screenshot(mode: &str) -> String {
             "window" => "-w",
             _ => "-f",
         };
-        let _ = Command::new("gnome-screenshot")
+        let st = Command::new("gnome-screenshot")
             .args([flag, &out_s])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
-        return out_s;
+        if st.is_ok_and(|s| s.success()) && out.exists() {
+            return out_s;
+        }
     }
     if command_exists("scrot") {
         let mut cmd = Command::new("scrot");
@@ -357,18 +410,36 @@ fn take_screenshot(mode: &str) -> String {
         } else if mode == "window" {
             cmd.arg("-u");
         }
-        let _ = cmd.arg(&out_s).status();
-        return out_s;
+        let st = cmd
+            .arg(&out_s)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if st.is_ok_and(|s| s.success()) && out.exists() {
+            return out_s;
+        }
     }
     if command_exists("import") {
         let mut cmd = Command::new("import");
         if mode == "full" {
             cmd.args(["-window", "root"]);
         }
-        let _ = cmd.arg(&out_s).status();
-        return out_s;
+        let st = cmd
+            .arg(&out_s)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if st.is_ok_and(|s| s.success()) && out.exists() {
+            return out_s;
+        }
     }
-    "No screenshot tool (GNOME D-Bus / grim / spectacle / scrot / import)".to_string()
+    if lang == Lang::Tr {
+        "Ekran görüntüsü alınamadı (GNOME / grim / spectacle / scrot / import)".to_string()
+    } else {
+        "Screenshot unavailable (GNOME D-Bus / grim / spectacle / scrot / import)".to_string()
+    }
 }
 
 /// Generates a non-overwriting destination path next to `src`.
@@ -427,6 +498,9 @@ pub fn convert_file(src: &Path, target_ext: &str) -> Result<PathBuf, String> {
                 &src.display().to_string(),
                 &dst.display().to_string(),
             ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map_err(|e| format!("ffmpeg: {e}"))?;
         if status.success() {
@@ -435,23 +509,41 @@ pub fn convert_file(src: &Path, target_ext: &str) -> Result<PathBuf, String> {
         return Err("ffmpeg failed to convert file".into());
     }
 
-    // Documents via LibreOffice headless
+    // Documents via LibreOffice headless (use a temporary dir so existing PDFs are never overwritten)
     if ext_low == "pdf" && command_exists("libreoffice") {
-        let out_dir = dst.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "linux_perch_lo_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
         let status = Command::new("libreoffice")
             .args([
                 "--headless",
                 "--convert-to",
                 "pdf",
                 "--outdir",
-                &out_dir.display().to_string(),
+                &tmp_dir.display().to_string(),
                 &src.display().to_string(),
             ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map_err(|e| format!("libreoffice: {e}"))?;
-        if status.success() {
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("converted");
+        let produced = tmp_dir.join(format!("{stem}.pdf"));
+        if status.success() && produced.exists() {
+            let move_res = std::fs::rename(&produced, &dst)
+                .or_else(|_| std::fs::copy(&produced, &dst).map(|_| ()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            move_res.map_err(|e| format!("save pdf: {e}"))?;
             return Ok(dst);
         }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     Err(format!("Unsupported conversion to .{ext_low}"))
