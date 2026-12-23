@@ -1119,3 +1119,89 @@ fn dock_context_menu_opens_dock_settings_section() {
     assert_eq!(app.active_panel, PanelId::Settings);
     assert_eq!(app.panels.settings.section, 3);
 }
+
+#[test]
+fn default_config_suppresses_system_notifications_and_settings_toggle_emits_event() {
+    use linux_perch::panels::PanelCtx;
+    use linux_perch::panels::settings::SettingsPanel;
+    use linux_perch::ui::hit::Action;
+
+    let _guard = IntegrationConfigGuard::lock();
+    let (tx, rx) = EventSender::channel();
+    let mut cfg = Config::default();
+    assert!(cfg.notifications.suppress_system_popups);
+    assert!(cfg.should_suppress_system_notifications());
+
+    let theme = ThemeColors::preset("midnight");
+    let mut panel = SettingsPanel::default();
+    let mut ctx = PanelCtx {
+        cfg: &mut cfg,
+        tx: &tx,
+        theme: &theme,
+        lang: Lang::Tr,
+    };
+
+    assert!(panel.on_action(&Action::SettingsToggleSuppressSysNotif, &mut ctx));
+    assert!(!ctx.cfg.notifications.suppress_system_popups);
+    assert!(!ctx.cfg.should_suppress_system_notifications());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::SyncSystemNotifications(false))
+    ));
+
+    assert!(panel.on_action(&Action::SettingsToggleSuppressSysNotif, &mut ctx));
+    assert!(ctx.cfg.notifications.suppress_system_popups);
+    assert!(ctx.cfg.should_suppress_system_notifications());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::SyncSystemNotifications(true))
+    ));
+}
+
+#[test]
+fn controls_dnd_persists_when_snapshot_dnd_is_none_during_sysnotif_suppression() {
+    use linux_perch::panels::controls::{ControlsPanel, ControlsSnapshot};
+
+    let mut ctrl = ControlsPanel::new();
+    ctrl.state.dnd = false;
+    ctrl.apply_snapshot(ControlsSnapshot {
+        dnd: None,
+        ..ControlsSnapshot::default()
+    });
+    assert!(!ctrl.state.dnd);
+
+    ctrl.state.dnd = true;
+    ctrl.apply_snapshot(ControlsSnapshot {
+        dnd: None,
+        ..ControlsSnapshot::default()
+    });
+    assert!(ctrl.state.dnd);
+}
+
+#[test]
+fn notification_event_shows_island_popup_only_when_island_dnd_off() {
+    let (tx, rx) = EventSender::channel();
+    let mut app = App::new(Config::default(), tx.clone(), rx, false);
+    assert!(!app.panels.controls.state.dnd);
+
+    tx.send(AppEvent::NotificationAdded {
+        app: "Signal".into(),
+        title: "Test".into(),
+        body: "Ada bildirimi".into(),
+    });
+    assert!(app.tick(0.016));
+    assert!(matches!(
+        app.popups.active,
+        Some((PopupKind::Notification { .. }, _))
+    ));
+
+    app.popups.active = None;
+    app.panels.controls.state.dnd = true;
+    tx.send(AppEvent::NotificationAdded {
+        app: "Signal".into(),
+        title: "Test 2".into(),
+        body: "DND açık".into(),
+    });
+    assert!(app.tick(0.016));
+    assert!(app.popups.active.is_none());
+}

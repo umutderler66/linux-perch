@@ -46,7 +46,7 @@ pub struct ControlsSnapshot {
     pub airplane: bool,
     pub night_light: bool,
     pub energy_saver: bool,
-    pub dnd: bool,
+    pub dnd: Option<bool>,
 }
 
 impl Default for ControlsSnapshot {
@@ -66,7 +66,7 @@ impl Default for ControlsSnapshot {
             airplane: false,
             night_light: false,
             energy_saver: false,
-            dnd: false,
+            dnd: None,
         }
     }
 }
@@ -236,8 +236,10 @@ impl ControlsPanel {
         if self.last_energy_cmd.elapsed() >= USER_GRACE {
             self.state.energy_saver = snap.energy_saver;
         }
-        if self.last_dnd_cmd.elapsed() >= USER_GRACE {
-            self.state.dnd = snap.dnd;
+        if self.last_dnd_cmd.elapsed() >= USER_GRACE
+            && let Some(dnd) = snap.dnd
+        {
+            self.state.dnd = dnd;
         }
     }
 
@@ -1098,9 +1100,7 @@ pub fn collect_controls_snapshot(
     if let Some(saver) = read_power_saver() {
         snap.energy_saver = saver;
     }
-    if let Some(dnd) = read_dnd() {
-        snap.dnd = dnd;
-    }
+    snap.dnd = read_dnd();
     snap
 }
 
@@ -1397,6 +1397,9 @@ fn read_power_saver() -> Option<bool> {
 }
 
 fn read_dnd() -> Option<bool> {
+    if crate::platform::sysnotif::is_suppressing_gnome_banners() {
+        return None;
+    }
     if !command_exists("gsettings") {
         return None;
     }
@@ -1568,6 +1571,9 @@ fn set_power_saver(on: bool) {
 }
 
 fn set_dnd(on: bool) {
+    if crate::platform::sysnotif::is_suppressing_gnome_banners() {
+        return;
+    }
     spawn_bg("ctrl-dnd", move || {
         if command_exists("gsettings") {
             run_quiet(

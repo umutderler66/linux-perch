@@ -6,7 +6,7 @@ use clap::{Parser, ValueEnum};
 use linux_perch::app::App;
 use linux_perch::config::{self, BackendChoice};
 use linux_perch::events::EventSender;
-use linux_perch::platform::{self, DockSurfaceSpec, desktop, sysbar, wayland, x11};
+use linux_perch::platform::{self, DockSurfaceSpec, desktop, sysbar, sysnotif, wayland, x11};
 use linux_perch::shots;
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
@@ -48,6 +48,14 @@ struct Cli {
     /// Restore any previously hidden native dock/panel and exit
     #[arg(long)]
     restore_system_bar: bool,
+
+    /// Keep native desktop notification popups visible even while Island notifications are active
+    #[arg(long)]
+    keep_system_notifications: bool,
+
+    /// Restore any previously suppressed native notification popups and exit
+    #[arg(long)]
+    restore_system_notifications: bool,
 
     /// Start expanded on the Settings tab
     #[arg(long)]
@@ -98,6 +106,18 @@ fn main() {
             Ok(false) => println!("No hidden desktop bar state found."),
             Err(e) => {
                 eprintln!("Failed to restore system bar: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if cli.restore_system_notifications {
+        match sysnotif::restore_system_notifications() {
+            Ok(true) => println!("Restored native desktop notification popups."),
+            Ok(false) => println!("No suppressed notification popup state found."),
+            Err(e) => {
+                eprintln!("Failed to restore system notification popups: {e}");
                 std::process::exit(1);
             }
         }
@@ -157,6 +177,9 @@ fn main() {
     } else if cli.hide_system_bar {
         cfg.dock.hide_system_bar = true;
     }
+    if cli.keep_system_notifications {
+        cfg.notifications.suppress_system_popups = false;
+    }
 
     let backend = match cli.backend {
         Some(BackendArg::Auto) => BackendChoice::Auto,
@@ -176,20 +199,27 @@ fn main() {
 
     platform::install_signal_handlers();
 
-    // Sync native bar hiding (and recover any leftover state from an earlier unclean exit).
-    // Skip touching real desktop bars during automated `--smoke-exit-ms` runs.
-    struct ShutdownBarRestore {
-        _guard: sysbar::SystemBarGuard,
+    // Sync native bar hiding and notification popup suppression (and recover any leftover state
+    // from an earlier unclean exit). Skip touching real desktop settings during `--smoke-exit-ms`.
+    struct ShutdownRestoreGuards {
+        _bar: sysbar::SystemBarGuard,
+        _notif: sysnotif::SystemNotifGuard,
     }
-    impl Drop for ShutdownBarRestore {
+    impl Drop for ShutdownRestoreGuards {
         fn drop(&mut self) {
             let _ = sysbar::restore_system_bar();
+            let _ = sysnotif::restore_system_notifications();
         }
     }
-    let sysbar_guard = if cli.smoke_exit_ms.is_none() {
-        let mut guard = sysbar::SystemBarGuard::new();
-        guard.sync(cfg.dock.enabled && cfg.dock.hide_system_bar);
-        Some(ShutdownBarRestore { _guard: guard })
+    let sys_guards = if cli.smoke_exit_ms.is_none() {
+        let mut bar_guard = sysbar::SystemBarGuard::new();
+        bar_guard.sync(cfg.dock.enabled && cfg.dock.hide_system_bar);
+        let mut notif_guard = sysnotif::SystemNotifGuard::new();
+        notif_guard.sync(cfg.should_suppress_system_notifications());
+        Some(ShutdownRestoreGuards {
+            _bar: bar_guard,
+            _notif: notif_guard,
+        })
     } else {
         None
     };
@@ -248,13 +278,13 @@ fn main() {
         };
         match wayland::run(host, wl_opts, wake_source) {
             Ok(()) => {
-                drop(sysbar_guard);
+                drop(sys_guards);
                 return;
             }
             Err((err, returned_host)) => {
                 if backend == BackendChoice::Wayland {
                     eprintln!("Wayland backend failed: {err}");
-                    drop(sysbar_guard);
+                    drop(sys_guards);
                     std::process::exit(1);
                 }
                 log::warn!("Wayland unavailable ({err}); falling back to X11");
@@ -276,7 +306,7 @@ fn main() {
 
     let res = x11::run(host.as_mut(), x11_opts);
     host.on_shutdown();
-    drop(sysbar_guard);
+    drop(sys_guards);
     if let Err(e) = res {
         eprintln!("Failed to start display backend: {e}");
         std::process::exit(1);

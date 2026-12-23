@@ -35,7 +35,7 @@ use crate::panels::{Key, Panel, PanelCtx, PanelId, panel_order};
 use crate::platform::desktop::{self, DesktopApp};
 use crate::platform::{
     DesktopWindowState, DockSurfaceSpec, PlatformHost, PlatformInput, WindowAction, WindowRole,
-    dbus, sysbar,
+    dbus, sysbar, sysnotif,
 };
 use crate::popups::{PopupKind, PopupManager};
 use crate::ui::hit::{Action, HitRegion, find_hit};
@@ -462,6 +462,7 @@ impl App {
                 AppEvent::Redraw => self.island_dirty = true,
                 AppEvent::ConfigReloaded => {
                     let prev_hide = self.cfg.dock.enabled && self.cfg.dock.hide_system_bar;
+                    let prev_suppress = self.cfg.should_suppress_system_notifications();
                     self.cfg = config::load_or_create_config();
                     self.panels.settings.sync_from_config(&self.cfg);
                     self.panels.search.set_pinned_keys(&self.cfg.dock.pins);
@@ -475,12 +476,19 @@ impl App {
                     if prev_hide != next_hide {
                         spawn_sysbar_sync(next_hide);
                     }
+                    let next_suppress = self.cfg.should_suppress_system_notifications();
+                    if prev_suppress != next_suppress {
+                        spawn_sysnotif_sync(next_suppress);
+                    }
                     self.island_dirty = true;
                     self.dock.dirty = true;
                 }
                 AppEvent::SyncSystemBar(hide) => {
                     spawn_sysbar_sync(*hide);
                     self.dock.dirty = true;
+                }
+                AppEvent::SyncSystemNotifications(suppress) => {
+                    spawn_sysnotif_sync(*suppress);
                 }
                 AppEvent::ReminderFired { title } => {
                     if self.cfg.popups.reminders && !self.panels.controls.state.dnd {
@@ -1233,6 +1241,19 @@ fn spawn_sysbar_sync(hide: bool) {
                 let _ = sysbar::hide_system_bar();
             } else {
                 let _ = sysbar::restore_system_bar();
+            }
+        })
+        .ok();
+}
+
+fn spawn_sysnotif_sync(suppress: bool) {
+    std::thread::Builder::new()
+        .name("sysnotif-sync".into())
+        .spawn(move || {
+            if suppress {
+                let _ = sysnotif::suppress_system_notifications();
+            } else {
+                let _ = sysnotif::restore_system_notifications();
             }
         })
         .ok();

@@ -167,6 +167,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.hide_sysbar" => "Mevcut alt/üst barı gizle",
         "set.dock_hide" => "Otomatik gizle",
         "set.dock_import" => "Mevcut panelden çek",
+        "set.suppress_sys_notif" => "Sistem bildirim popuplarını kapat",
         "set.version" => "Sürüm",
         "set.developer" => "Geliştirici",
         "set.data_dir" => "Ayar ve veriler yerelde saklanır",

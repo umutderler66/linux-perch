@@ -442,7 +442,7 @@ mod tests {
         assert!(ctrl.on_action(&Action::CtrlToggleDnd, &mut ctx));
         assert!(ctrl.state.dnd);
         let stale = ControlsSnapshot {
-            dnd: false,
+            dnd: Some(false),
             ..ControlsSnapshot::default()
         };
         ctrl.apply_snapshot(stale);

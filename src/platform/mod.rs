@@ -3,6 +3,7 @@
 pub mod dbus;
 pub mod desktop;
 pub mod sysbar;
+pub mod sysnotif;
 pub mod wayland;
 pub mod x11;
 

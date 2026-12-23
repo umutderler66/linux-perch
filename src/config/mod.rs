@@ -640,10 +640,21 @@ pub struct MusicCfg {
     pub synced_lyrics: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationsCfg {
     pub claim_daemon: bool,
+    #[serde(default = "default_true")]
+    pub suppress_system_popups: bool,
+}
+
+impl Default for NotificationsCfg {
+    fn default() -> Self {
+        Self {
+            claim_daemon: false,
+            suppress_system_popups: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -686,6 +697,10 @@ impl Default for Config {
 impl Config {
     pub fn lang(&self) -> Lang {
         i18n::resolve_lang(&self.general.language)
+    }
+
+    pub fn should_suppress_system_notifications(&self) -> bool {
+        self.popups.notifications && self.notifications.suppress_system_popups
     }
 
     pub fn theme_colors(&self) -> ThemeColors {
@@ -794,6 +809,7 @@ mod tests {
         assert_eq!(parsed, Config::default());
         assert!(!parsed.dock.enabled);
         assert!(parsed.dock.hide_system_bar);
+        assert!(parsed.notifications.suppress_system_popups);
         assert_eq!(parsed.island.dodge, DodgeMode::Off);
     }
 

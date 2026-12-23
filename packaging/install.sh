@@ -178,6 +178,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     stop_running_instance
     if [[ -x "${BIN_DIR}/linux-perch" ]]; then
         "${BIN_DIR}/linux-perch" --restore-system-bar >/dev/null 2>&1 || true
+        "${BIN_DIR}/linux-perch" --restore-system-notifications >/dev/null 2>&1 || true
         "${BIN_DIR}/linux-perch" --uninstall-autostart >/dev/null 2>&1 || true
     fi
     if command -v systemctl >/dev/null 2>&1; then

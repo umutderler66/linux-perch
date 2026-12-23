@@ -33,7 +33,7 @@
 | **Music (MPRIS2 + LRCLIB)** — album art, wavy animated seek bar, volume, and optional synced lyrics.<br>![Music](docs/screenshots/music.png) | **Quick Controls** — PipeWire/PulseAudio volume, backlight brightness, battery, Wi-Fi, Bluetooth, Airplane, Night Light, Power Saver, DND.<br>![Controls](docs/screenshots/controls.png) |
 | **Calendar & Reminders** — natural-language reminders in EN & TR (`"call mum 6pm"`, `"yarın 14:30 toplantı"`, `"10 dk sonra çay"`) + `.ics` feeds.<br>![Calendar](docs/screenshots/calendar.png) | **Search & Calculator** — `.desktop` fuzzy app launcher, built-in math evaluator (`sqrt`, `sin`, `cos`, `^`), home files, web query.<br>![Search](docs/screenshots/search.png) |
 | **Widgets** — Open-Meteo weather, mounted drives, and countdown timer with live collapsed pill indicator.<br>![Widgets](docs/screenshots/widgets.png) | **Task Manager (`/proc`)** — zero-dependency CPU & RAM Catmull-Rom sparklines, sortable process list, and `SIGTERM` end task.<br>![Task Manager](docs/screenshots/taskmgr.png) |
-| **Clipboard History** — up to 200 items via `wl-paste`/`xclip`/`xsel`, pin/unpin, instant search filter.<br>![Clipboard](docs/screenshots/clipboard.png) | **Notifications** — unified feed with unread badge count on the collapsed pill.<br>![Notifications](docs/screenshots/notifications.png) |
+| **Clipboard History** — up to 200 items via `wl-paste`/`xclip`/`xsel`, pin/unpin, instant search filter.<br>![Clipboard](docs/screenshots/clipboard.png) | **Notifications** — unified feed with unread badge count; automatically suppresses duplicate native desktop popups (GNOME, KDE, XFCE, Cinnamon, MATE, Dunst, SwayNC, Mako) and restores them on exit (toggle in **Settings → General** or `--keep-system-notifications`).<br>![Notifications](docs/screenshots/notifications.png) |
 | **File Shelf** — drag-and-drop paths via Wayland `wl_data_device`, Copy/Move mode toggle.<br>![File Shelf](docs/screenshots/shelf.png) | **OSD Popups** — compact volume, brightness, mic, Caps Lock, battery, and reminder pills.<br>![OSD Popup](docs/screenshots/popup.png) |
 
 ### Optional Glass Dock (Off by Default)
@@ -112,6 +112,8 @@ cargo build --release
 | `--dock` / `--no-dock` | Override `[dock] enabled` for this session |
 | `--keep-system-bar` / `--hide-system-bar` | Keep or force-hide the desktop's native dock/panel while Glass Dock is active |
 | `--restore-system-bar` | Restore any previously hidden native desktop dock/panel and exit |
+| `--keep-system-notifications` | Keep native desktop notification popups visible even while Island notifications are active |
+| `--restore-system-notifications` | Restore any previously suppressed native notification popups and exit |
 | `--settings` | Launch expanded directly on the Settings tab |
 | `--check-env` | Print diagnostics (DE, Wayland/X11, MPRIS players, battery, CLI utilities) |
 | `--print-default-config` | Print default `config.toml` |

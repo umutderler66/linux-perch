@@ -28,6 +28,7 @@ pub struct SettingsSnapshot {
     pub dock_edge: DockEdge,
     pub dock_hide: DockHide,
     pub hide_system_bar: bool,
+    pub suppress_system_popups: bool,
 }
 
 impl Default for SettingsSnapshot {
@@ -52,6 +53,7 @@ impl SettingsSnapshot {
             dock_edge: cfg.dock.edge,
             dock_hide: cfg.dock.hide,
             hide_system_bar: cfg.dock.hide_system_bar,
+            suppress_system_popups: cfg.notifications.suppress_system_popups,
         }
     }
 }
@@ -155,6 +157,16 @@ impl Panel for SettingsPanel {
                 ctx.cfg.music.synced_lyrics = !ctx.cfg.music.synced_lyrics;
                 self.sync_from_config(ctx.cfg);
                 let _ = config::save_config(ctx.cfg);
+                true
+            }
+            Action::SettingsToggleSuppressSysNotif => {
+                ctx.cfg.notifications.suppress_system_popups =
+                    !ctx.cfg.notifications.suppress_system_popups;
+                self.sync_from_config(ctx.cfg);
+                let _ = config::save_config(ctx.cfg);
+                ctx.tx.send(AppEvent::SyncSystemNotifications(
+                    ctx.cfg.should_suppress_system_notifications(),
+                ));
                 true
             }
             Action::SettingsSetShape(s) => {
@@ -278,16 +290,17 @@ fn draw_toggle_row(
     theme: &ThemeColors,
     lang: Lang,
 ) {
+    let y_off = ((rect.h - 20.0) * 0.5).max(2.0);
     p.fill_rounded_rect(rect, 8.0, theme.card_hover.scale_alpha(0.65));
     p.draw_text(
-        RectF::new(rect.x + 10.0, rect.y + 5.0, rect.w - 72.0, 20.0),
+        RectF::new(rect.x + 10.0, rect.y + y_off, rect.w - 72.0, 20.0),
         label,
         11.5,
         FontWeight::Medium,
         theme.text,
         TextAlign::Left,
     );
-    let badge = RectF::new(rect.right() - 56.0, rect.y + 5.0, 48.0, 20.0);
+    let badge = RectF::new(rect.right() - 56.0, rect.y + y_off, 48.0, 20.0);
     p.fill_rounded_rect(badge, 6.0, if on { theme.accent } else { theme.card_bg });
     p.draw_text(
         badge,
@@ -316,9 +329,9 @@ fn draw_general(
     hits: &mut Vec<HitRegion>,
 ) {
     p.draw_text(
-        RectF::new(inner.x, inner.y, 140.0, 22.0),
+        RectF::new(inner.x, inner.y, 140.0, 18.0),
         i18n::t(lang, "set.language"),
-        12.0,
+        11.5,
         FontWeight::SemiBold,
         theme.text,
         TextAlign::Left,
@@ -327,13 +340,13 @@ fn draw_general(
         .into_iter()
         .enumerate()
     {
-        let r = RectF::new(inner.x + i as f32 * 88.0, inner.y + 26.0, 80.0, 26.0);
+        let r = RectF::new(inner.x + i as f32 * 88.0, inner.y + 22.0, 80.0, 24.0);
         let active = snap.language.eq_ignore_ascii_case(code);
         draw_pill_btn(p, r, label, active, 11.0, theme);
         hits.push(HitRegion::new(r, Action::SettingsSetLang(code.to_string())));
     }
 
-    let auto_r = RectF::new(inner.x, inner.y + 68.0, inner.w, 30.0);
+    let auto_r = RectF::new(inner.x, inner.y + 54.0, inner.w, 28.0);
     draw_toggle_row(
         p,
         auto_r,
@@ -344,7 +357,23 @@ fn draw_general(
     );
     hits.push(HitRegion::new(auto_r, Action::SettingsToggleAutostart));
 
-    let lyr_r = RectF::new(inner.x, inner.y + 108.0, inner.w, 30.0);
+    let notif_r = RectF::new(inner.x, inner.y + 88.0, inner.w, 28.0);
+    if notif_r.bottom() <= inner.bottom() + 2.0 {
+        draw_toggle_row(
+            p,
+            notif_r,
+            i18n::t(lang, "set.suppress_sys_notif"),
+            snap.suppress_system_popups,
+            theme,
+            lang,
+        );
+        hits.push(HitRegion::new(
+            notif_r,
+            Action::SettingsToggleSuppressSysNotif,
+        ));
+    }
+
+    let lyr_r = RectF::new(inner.x, inner.y + 122.0, inner.w, 28.0);
     if lyr_r.bottom() <= inner.bottom() + 2.0 {
         draw_toggle_row(
             p,
@@ -357,7 +386,7 @@ fn draw_general(
         hits.push(HitRegion::new(lyr_r, Action::SettingsToggleSyncedLyrics));
     }
 
-    let dock_r = RectF::new(inner.x, inner.y + 148.0, inner.w, 30.0);
+    let dock_r = RectF::new(inner.x, inner.y + 156.0, inner.w, 28.0);
     if dock_r.bottom() <= inner.bottom() + 2.0 {
         draw_toggle_row(
             p,
@@ -756,30 +785,39 @@ mod tests {
     fn dock_and_general_settings_hits_stay_within_bounds() {
         let theme = ThemeColors::preset("midnight");
         let area = RectF::new(16.0, 42.0, 520.0, 220.0);
-        for section in 0..=4 {
-            let mut panel = SettingsPanel {
-                section,
-                ..SettingsPanel::default()
-            };
-            let mut p = Painter::new(560, 280, 1.0);
-            let mut hits = Vec::new();
-            panel.draw(&mut p, area, &theme, Lang::Tr, &mut hits);
-            for h in &hits {
-                assert!(
-                    h.rect.x >= area.x
-                        && h.rect.right() <= area.right()
-                        && h.rect.y >= area.y
-                        && h.rect.bottom() <= area.bottom(),
-                    "section {section} hit {:?} out of bounds {:?}",
-                    h.action,
-                    h.rect
-                );
-            }
-            if section == 0 || section == 3 {
-                assert!(
-                    hits.iter().any(|h| h.action == Action::SettingsToggleDock),
-                    "section {section} should expose SettingsToggleDock"
-                );
+        for lang in [Lang::En, Lang::Tr] {
+            for section in 0..=4 {
+                let mut panel = SettingsPanel {
+                    section,
+                    ..SettingsPanel::default()
+                };
+                let mut p = Painter::new(560, 280, 1.0);
+                let mut hits = Vec::new();
+                panel.draw(&mut p, area, &theme, lang, &mut hits);
+                for h in &hits {
+                    assert!(
+                        h.rect.x >= area.x
+                            && h.rect.right() <= area.right()
+                            && h.rect.y >= area.y
+                            && h.rect.bottom() <= area.bottom(),
+                        "lang {lang:?} section {section} hit {:?} out of bounds {:?}",
+                        h.action,
+                        h.rect
+                    );
+                }
+                if section == 0 || section == 3 {
+                    assert!(
+                        hits.iter().any(|h| h.action == Action::SettingsToggleDock),
+                        "section {section} should expose SettingsToggleDock"
+                    );
+                }
+                if section == 0 {
+                    assert!(
+                        hits.iter()
+                            .any(|h| h.action == Action::SettingsToggleSuppressSysNotif),
+                        "section 0 should expose SettingsToggleSuppressSysNotif"
+                    );
+                }
             }
         }
     }

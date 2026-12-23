@@ -167,6 +167,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "set.hide_sysbar" => "Hide system bars",
         "set.dock_hide" => "Auto-hide dock",
         "set.dock_import" => "Import panel pins",
+        "set.suppress_sys_notif" => "Hide system notification popups",
         "set.version" => "Version",
         "set.developer" => "Developer",
         "set.data_dir" => "Config & data stored locally",

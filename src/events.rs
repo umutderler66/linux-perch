@@ -53,6 +53,7 @@ pub enum AppEvent {
     ToolsFilePicked(PathBuf),
     ShelfFilesPicked(Vec<PathBuf>),
     SyncSystemBar(bool),
+    SyncSystemNotifications(bool),
     ScreenTimeTick {
         active_app: String,
     },

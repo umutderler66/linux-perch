@@ -133,6 +133,7 @@ pub enum Action {
     SettingsSetDockHide(DockHide),
     SettingsImportSystemPins,
     SettingsToggleSyncedLyrics,
+    SettingsToggleSuppressSysNotif,
     SettingsReportIssue,
 
     // Dock

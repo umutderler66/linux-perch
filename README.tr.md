@@ -33,7 +33,7 @@
 | **Müzik (MPRIS2 + LRCLIB)** — albüm kapağı, dalgalı ilerleme çubuğu, ses ayarı ve eşzamanlı şarkı sözleri.<br>![Müzik](docs/screenshots/music.png) | **Hızlı Kontroller** — PipeWire/PulseAudio ses, parlaklık, pil, Wi-Fi, Bluetooth, Uçak Modu, Gece Işığı, Güç Tasarrufu, Rahatsız Etme.<br>![Kontroller](docs/screenshots/controls.png) |
 | **Takvim ve Hatırlatıcılar** — Türkçe ve İngilizce doğal dil çözümleme (`"yarın 14:30 toplantı"`, `"10 dk sonra çay"`) + `.ics` takvim abonelikleri.<br>![Takvim](docs/screenshots/calendar.png) | **Arama ve Hesap Makinesi** — `.desktop` uygulamaları hızlı başlatma, yerleşik matematik motoru, dosya ve web araması.<br>![Arama](docs/screenshots/search.png) |
 | **Araçlar (Widget'lar)** — Open-Meteo hava durumu, bağlı diskler ve kapalı adada canlı görünen geri sayım sayacı.<br>![Araçlar](docs/screenshots/widgets.png) | **Görev Yöneticisi (`/proc`)** — harici araç olmadan CPU ve RAM grafikleri, sıralanabilir süreç listesi, `SIGTERM` sonlandırma.<br>![Görev Yöneticisi](docs/screenshots/taskmgr.png) |
-| **Pano Geçmişi** — `wl-paste`/`xclip`/`xsel` ile 200 öğeye kadar geçmiş, sabitleme, anlık filtreleme.<br>![Pano](docs/screenshots/clipboard.png) | **Bildirimler** — okunmamış sayaç rozeti ve tek tıkla temizleme.<br>![Bildirimler](docs/screenshots/notifications.png) |
+| **Pano Geçmişi** — `wl-paste`/`xclip`/`xsel` ile 200 öğeye kadar geçmiş, sabitleme, anlık filtreleme.<br>![Pano](docs/screenshots/clipboard.png) | **Bildirimler** — okunmamış sayaç rozeti ve tek tıkla temizleme; ada bildirimleri etkinken çift popup olmaması için yerel sistem bildirim popuplarını (GNOME, KDE, XFCE, Cinnamon, MATE, Dunst, SwayNC, Mako) otomatik kapatıp çıkışta geri yükler (**Ayarlar → Genel** veya `--keep-system-notifications`).<br>![Bildirimler](docs/screenshots/notifications.png) |
 | **Dosya Rafı** — Wayland sürükle-bırak desteği, Kopyala/Taşı geçişi.<br>![Dosya Rafı](docs/screenshots/shelf.png) | **OSD Açılır Haplar** — ses, parlaklık, mikrofon, Caps Lock, pil ve hatırlatıcı bildirimleri.<br>![OSD Popup](docs/screenshots/popup.png) |
 
 ### Opsiyonel Glass Dock (Varsayılan Olarak Kapalı)
@@ -110,6 +110,8 @@ cargo build --release
 | `--dock` / `--no-dock` | Bu oturum için Glass Dock'u açar veya kapatır |
 | `--keep-system-bar` / `--hide-system-bar` | Glass Dock etkinken masaüstünün yerel alt barını korur veya zorla gizler |
 | `--restore-system-bar` | Önceden gizlenmiş yerel alt barı geri yükleyip çıkar |
+| `--keep-system-notifications` | Ada bildirimleri açıkken yerel sistem bildirim popuplarını da görünür bırakır |
+| `--restore-system-notifications` | Önceden kapatılmış sistem bildirim popuplarını geri açıp çıkar |
 | `--settings` | Doğrudan Ayarlar sekmesi açık şekilde başlatır |
 | `--check-env` | Masaüstü ortamı, Wayland/X11, MPRIS, pil ve araç tanılama çıktısı verir |
 | `--print-default-config` | Varsayılan `config.toml` içeriğini yazdırır |
